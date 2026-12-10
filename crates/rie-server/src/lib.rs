@@ -57,8 +57,10 @@ pub struct ServerConfig {
     pub constrain: bool,
     /// Enable online learning.
     pub rl: bool,
-    /// Persist the learned adapter here (implies `rl`).
+    /// Online LoRA/RL adapter path (`adapter.gguf` or persistence file).
     pub adapter: Option<PathBuf>,
+    /// Inference LoRA GGUF (`adapter.gguf` or adapter directory).
+    pub lora: Option<PathBuf>,
     /// Derive rewards from tool results sent back by the client.
     pub auto_reward: bool,
     pub rl_cfg: AdapterConfig,
@@ -104,6 +106,7 @@ impl Default for ServerConfig {
             constrain: true,
             rl: false,
             adapter: None,
+            lora: None,
             auto_reward: false,
             rl_cfg: AdapterConfig::default(),
             success_reward: 0.3,
@@ -152,9 +155,12 @@ pub struct State {
     pub headless: Vec<headless::HeadlessTool>,
     /// recently generated answer pages (id, page, spoken audio if any)
     pages: VecDeque<(String, ui::Page, Option<Vec<u8>>)>,
+    /// cross-verification log of active experts, layers, and similarity scores per request
+    engagement_log: VecDeque<Value>,
 }
 
 const MAX_PAGES: usize = 32;
+const MAX_ENGAGEMENTS: usize = 200;
 
 /// Name of the built-in memory tool.
 pub const RECALL_TOOL: &str = "recall_memory";
@@ -219,7 +225,90 @@ impl State {
             observed_order: VecDeque::new(),
             headless,
             pages: VecDeque::new(),
+            engagement_log: VecDeque::new(),
         }
+    }
+
+    fn layer_traces_json(layers: &[rie_core::lora::LayerLoraTrace]) -> Value {
+        Value::Array(
+            layers
+                .iter()
+                .map(|l| json!({"layer": l.layer, "projections": l.projections, "active_experts": l.active_experts}))
+                .collect(),
+        )
+    }
+
+    fn layer_range_label(layers: &[rie_core::lora::LayerLoraTrace]) -> Option<String> {
+        let (first, last) = (layers.first()?.layer, layers.last()?.layer);
+        Some(if first == last { format!("blk.{first}") } else { format!("blk.{first}..blk.{last}") })
+    }
+
+    fn engagement_json(&self) -> Value {
+        let t = self.engine.engagement_trace();
+        let range = Self::layer_range_label(&t.adapted_layers);
+        let candidates: Vec<Value> = t
+            .candidate_scores
+            .iter()
+            .map(|c| json!({"group": c.group, "expert": c.expert, "similarity": c.similarity}))
+            .collect();
+        json!({
+            "mode": t.mode,
+            "selected_expert": t.selected_expert,
+            "selected_group": t.selected_group,
+            "similarity": t.similarity,
+            "used_fallback": t.used_fallback,
+            "rank": t.rank,
+            "alpha": t.alpha,
+            "scale": t.scale,
+            "layer_range": range,
+            "adapted_layer_count": t.adapted_layers.len(),
+            "adapted_layers": Self::layer_traces_json(&t.adapted_layers),
+            "candidate_scores": candidates,
+        })
+    }
+
+    fn record_engagement(&mut self, id: &str, query_preview: &str) -> Value {
+        let eng = self.engagement_json();
+        let mode = eng.get("mode").and_then(Value::as_str).unwrap_or("base");
+        if mode != "base" {
+            let expert = eng.get("selected_expert").and_then(Value::as_str).unwrap_or("(base)");
+            let group = eng.get("selected_group").and_then(Value::as_str).unwrap_or("-");
+            let sim = eng.get("similarity").and_then(Value::as_f64).unwrap_or(0.0);
+            let range = eng.get("layer_range").and_then(Value::as_str).unwrap_or("none");
+            let n_layers = eng.get("adapted_layer_count").and_then(Value::as_u64).unwrap_or(0);
+            eprintln!(
+                "[rie-engagement] id={id} mode={mode} expert={expert} group={group} sim={sim:.4} layers={range} ({n_layers} adapted)"
+            );
+        }
+        if self.engagement_log.len() >= MAX_ENGAGEMENTS {
+            self.engagement_log.pop_front();
+        }
+        self.engagement_log.push_back(json!({
+            "id": id,
+            "ts": now(),
+            "query": clip(query_preview, 180),
+            "engagement": eng.clone(),
+        }));
+        eng
+    }
+
+    fn experts_ledger_json(&self) -> Value {
+        let map: serde_json::Map<String, Value> = self
+            .engine
+            .lora_ledger()
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    json!({
+                        "layer_range": Self::layer_range_label(&v),
+                        "adapted_layer_count": v.len(),
+                        "layers": Self::layer_traces_json(&v),
+                    }),
+                )
+            })
+            .collect();
+        Value::Object(map)
     }
 
     /// Let the model fill one tool's arguments (grammar-constrained, so always valid).
@@ -605,9 +694,10 @@ pub fn build_engine(cfg: &ServerConfig) -> Result<Engine, String> {
         model.gguf.lock_in_memory();
     }
     let n_ctx = cfg.n_ctx.min(model.cfg.ctx_train).max(64);
+    let lora_path = cfg.lora.clone().or_else(|| rie_core::lora::active_adapter_path(&cfg.model));
     let wants_rl = cfg.rl || cfg.adapter.is_some();
     #[cfg(feature = "gpu")]
-    if cfg.gpu && !wants_rl {
+    if cfg.gpu && !wants_rl && lora_path.is_none() {
         match rie_gpu::GpuBackend::new(
             model.clone(),
             rie_gpu::GpuConfig { n_ctx, max_batch: cfg.n_batch.min(32), kv_q8: cfg.kv != KvType::F16, ..Default::default() },
@@ -616,8 +706,8 @@ pub fn build_engine(cfg: &ServerConfig) -> Result<Engine, String> {
             Err(e) => eprintln!("rie-server: GPU unavailable ({e}); using the CPU"),
         }
     }
-    if cfg.gpu && wants_rl {
-        eprintln!("rie-server: online learning needs the CPU backend; ignoring --gpu");
+    if cfg.gpu && (wants_rl || lora_path.is_some()) {
+        eprintln!("rie-server: adapters/online learning need the CPU backend; ignoring --gpu");
     }
     let ecfg = EngineConfig {
         n_threads: cfg.threads,
@@ -630,6 +720,10 @@ pub fn build_engine(cfg: &ServerConfig) -> Result<Engine, String> {
     let mut backend = CpuBackend::with_kv_type(model.clone(), make_pool(&ecfg), n_ctx, ecfg.n_batch, ecfg.kv_type);
     backend.set_streaming(ecfg.stream_layers);
     let mut engine = Engine::with_backend(model, tok, Box::new(backend));
+    if let Some(lp) = lora_path {
+        let sel = rie_core::lora::LoraSelection::load(&lp, engine.model.cfg.n_layer).map_err(|e| e.to_string())?;
+        engine.set_lora_selection(Some(sel)).map_err(|e| e.to_string())?;
+    }
     if let Some(p) = &cfg.adapter {
         engine.load_adapter(p, cfg.rl_cfg.clone()).map_err(|e| e.to_string())?;
     } else if cfg.rl {
@@ -774,6 +868,19 @@ fn route(req: &http::Request, w: &mut TcpStream, state: &Arc<Mutex<State>>) -> s
             }
             st.save_adapter();
             http::write_json(w, 200, r#"{"ok":true}"#)?
+        }
+        ("GET", "/v1/engagement") => {
+            let st = lock(state);
+            let recent: Vec<Value> = st.engagement_log.iter().cloned().collect();
+            let v = json!({
+                "model": st.alias,
+                "n_layer": st.engine.model.cfg.n_layer,
+                "n_expert": st.engine.model.cfg.n_expert,
+                "n_expert_used": st.engine.model.cfg.n_expert_used,
+                "experts_ledger": st.experts_ledger_json(),
+                "recent": recent,
+            });
+            http::write_json(w, 200, &v.to_string())?
         }
         ("GET", "/v1/memory") => {
             let mut st = lock(state);
@@ -1248,6 +1355,7 @@ fn chat(body: &Value, w: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::
         .collect();
     let usage = json!({"prompt_tokens": stats.prompt_tokens, "completion_tokens": stats.generated_tokens, "total_tokens": stats.prompt_tokens + stats.generated_tokens,
         "prompt_tokens_details": {"cached_tokens": stats.reused_tokens}});
+    let engagement = st.record_engagement(&id, &query);
     drop(st);
     if stream {
         // flush any held-back content (e.g. a partial trigger that never became a call)
@@ -1262,7 +1370,7 @@ fn chat(body: &Value, w: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::
             http::sse(w, &chunk.to_string())?;
         }
         let mut last = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "timings": timings(&stats)});
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "timings": timings(&stats), "rie_engagement": engagement});
         if include_usage {
             last["usage"] = usage;
         }
@@ -1283,7 +1391,7 @@ fn chat(body: &Value, w: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::
         );
     }
     let resp = json!({"id": id, "object": "chat.completion", "created": created, "model": model,
-        "choices": [{"index": 0, "message": message, "finish_reason": finish}], "usage": usage, "timings": timings(&stats)});
+        "choices": [{"index": 0, "message": message, "finish_reason": finish}], "usage": usage, "timings": timings(&stats), "rie_engagement": engagement});
     http::write_json(w, 200, &resp.to_string())?;
     Ok(true)
 }
@@ -1311,10 +1419,11 @@ fn completion(body: &Value, w: &mut TcpStream, state: &Arc<Mutex<State>>) -> std
                 id.clone(),
                 Record { prompt: tokens, steps, call_from: None, tool_call_id: None, format: CallFormat::Hermes, rewarded: false },
             );
+            let engagement = st.record_engagement(&id, &prompt);
             let v = json!({"id": id, "object": "text_completion", "created": now(), "model": st.alias, "content": text,
                 "choices": [{"index": 0, "text": text, "finish_reason": if s.stop == rie_core::StopReason::MaxTokens { "length" } else { "stop" }}],
                 "usage": {"prompt_tokens": s.prompt_tokens, "completion_tokens": s.generated_tokens, "total_tokens": s.prompt_tokens + s.generated_tokens},
-                "timings": timings(&s)});
+                "timings": timings(&s), "rie_engagement": engagement});
             http::write_json(w, 200, &v.to_string())?
         }
         Err(e) => http::write_json(w, 400, &err_json(&e.to_string(), "invalid_request_error"))?,
@@ -1458,6 +1567,7 @@ pub fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
             }
             "--rl" => c.rl = true,
             "--adapter" => c.adapter = Some(PathBuf::from(val(&mut i)?)),
+            "--lora" => c.lora = Some(PathBuf::from(val(&mut i)?)),
             "--auto-reward" => {
                 c.auto_reward = true;
                 c.rl = true;
@@ -1566,6 +1676,7 @@ speech (Indian languages: numbers, currency and times are spoken as words):
 online learning (reinforcement learning from feedback):
       --rl                enable correction experts (in memory)
       --adapter FILE      enable and persist them in FILE
+      --lora FILE|DIR     attach LoRA adapter GGUF (`adapter.gguf`)
       --auto-reward       learn from tool results sent back by the client
       --experts K         number of correction experts (default 4)
       --rank R            rank per expert (default 8)
@@ -1576,4 +1687,4 @@ llama.cpp flags such as -ngl, -fa, --fit, --jinja, -np, --metrics are accepted a
 endpoints: /v1/chat/completions (tools, tool_choice, stream, response_format), /v1/completions,
            /v1/models, /health, /props, POST /v1/feedback, POST /v1/corrections, GET /v1/rl, POST /v1/rl/reset,
            GET /v1/memory[?q=..&k=..] (Markdown journal or search), POST /v1/memory (add a note),
-           GET /v1/tools, GET /v1/tools/NAME (learned tool card, Markdown)";
+           GET /v1/tools, GET /v1/tools/NAME (learned tool card, Markdown), GET /v1/engagement (active experts, layers, and routing trace)";

@@ -368,15 +368,7 @@ impl JsonConstraint {
                     }
                     return true;
                 }
-                // the cap counts characters, not bytes
-                *len += 1;
-                // at the length cap only the closing quote is allowed (never a dead end)
-                // free text = any string that is not restricted to an enum (values and the keys
-                // of free-form objects); enum strings are bounded by their allowed values
-                let capped = allowed.is_none() && (*len > self.max_string || winding);
-                if (capped || *len > MAX_STRING) && (b != b'"' || *esc || *uni > 0) {
-                    return false;
-                }
+                // finish any in-flight escape sequence before advancing the char cap
                 if *uni > 0 {
                     if !b.is_ascii_hexdigit() {
                         return false;
@@ -397,6 +389,15 @@ impl JsonConstraint {
                         }
                         _ => false,
                     };
+                }
+                // the cap counts characters, not bytes
+                *len += 1;
+                // at the length cap only the closing quote is allowed (never a dead end)
+                // free text = any string that is not restricted to an enum (values and the keys
+                // of free-form objects); enum strings are bounded by their allowed values
+                let capped = allowed.is_none() && (*len > self.max_string || winding);
+                if (capped || *len > MAX_STRING) && b != b'"' {
+                    return false;
                 }
                 return match b {
                     b'"' => {

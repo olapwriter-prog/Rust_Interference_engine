@@ -64,8 +64,8 @@ enum Cmd {
         #[arg(long = "type", default_value = "Q4_0")]
         ty: String,
     },
-    /// Convert a dense model into a mixture of experts (only the top experts run per
-    /// token). Measure quality with `perplexity` afterwards.
+    /// Convert a dense model into a mixture of experts (or fuse/pack LoRA experts
+    /// `--lora` / bundle dir natively into an MoE GGUF). Measure quality with `perplexity` afterwards.
     Moefy {
         input: PathBuf,
         output: PathBuf,
@@ -83,6 +83,12 @@ enum Cmd {
         calib_tokens: usize,
         #[arg(short, long, default_value_t = 4)]
         threads: usize,
+        /// LoRA adapter GGUF(s) or a `router.json` LoRA-MoE bundle directory to pack/merge into MoE.
+        #[arg(long)]
+        lora: Vec<PathBuf>,
+        /// Optional per-expert calibration text files matching `--lora` order.
+        #[arg(long)]
+        expert_calib: Vec<PathBuf>,
     },
     /// Compute perplexity over a text file.
     Perplexity {
@@ -125,6 +131,9 @@ struct Common {
     /// Stream layers from flash: run models larger than free RAM (slower, flash-bound).
     #[arg(long)]
     stream: bool,
+    /// Optional LoRA adapter GGUF (`adapter.gguf` or directory containing it).
+    #[arg(long)]
+    lora: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -260,7 +269,12 @@ fn build_engine(c: &Common, gguf: Arc<GgufFile>) -> Result<Engine, Box<dyn std::
         b.set_streaming(cfg.stream_layers);
         Box::new(b)
     };
-    let e = Engine::with_backend(model, tok, backend);
+    let mut e = Engine::with_backend(model, tok, backend);
+    let lora_path = c.lora.clone().or_else(|| c.model.as_deref().and_then(rie_core::lora::active_adapter_path));
+    if let Some(lp) = lora_path {
+        let sel = rie_core::lora::LoraSelection::load(&lp, e.model.cfg.n_layer)?;
+        e.set_lora_selection(Some(sel))?;
+    }
     eprintln!(
         "loaded {} ({}, {} layers, {:.2} GB weights, main type {}) in {:.2}s on {}",
         e.model.cfg.name.as_deref().unwrap_or("model"),
@@ -464,32 +478,66 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
             std::fs::write(&output, &img)?;
             println!("wrote {} ({:.1} MB → {:.1} MB, {})", output.display(), before as f64 / 1e6, img.len() as f64 / 1e6, target.name());
         }
-        Cmd::Moefy { input, output, experts, used, calib, calib_tokens, threads } => {
+        Cmd::Moefy { input, output, experts, used, calib, calib_tokens, threads, lora, expert_calib } => {
             let g = Arc::new(GgufFile::open(&input)?);
-            let calib = match calib {
+            let need_tok = calib.is_some() || !expert_calib.is_empty();
+            let (base_model, tok_opt) = if need_tok || !lora.is_empty() {
+                let (m, t) = load_model_from(g.clone())?;
+                (Some(m), Some(t))
+            } else {
+                (None, None)
+            };
+            let calib_toks = match calib {
                 Some(p) => {
-                    let (_, tok) = load_model_from(g.clone())?;
+                    let tok = tok_opt.as_ref().unwrap();
                     let mut t = tok.encode(&std::fs::read_to_string(p)?, true, false);
                     t.truncate(calib_tokens);
                     Some(t)
                 }
                 None => None,
             };
-            let opts = rie_core::convert::MoefyOptions { n_expert: experts, n_used: used, calib, threads, ..Default::default() };
-            let (img, rep) = rie_core::convert::moefy(g, &opts)?;
+            let (img, rep, final_experts) = if !lora.is_empty() {
+                let n_layer = base_model.as_ref().unwrap().cfg.n_layer;
+                let mut specs = rie_core::convert::load_lora_specs(&lora, n_layer)?;
+                for (i, ep) in expert_calib.iter().enumerate() {
+                    if let Some(sp) = specs.get_mut(i) {
+                        let tok = tok_opt.as_ref().unwrap();
+                        let mut t = tok.encode(&std::fs::read_to_string(ep)?, true, false);
+                        t.truncate(calib_tokens);
+                        sp.calib = Some(t);
+                    }
+                }
+                let final_experts = if specs.len() >= 2 { specs.len() } else { experts };
+                let (img, rep) = rie_core::convert::moefy_lora(
+                    g,
+                    &rie_core::convert::MoefyLoraOptions {
+                        specs,
+                        n_expert: Some(experts),
+                        n_used: used,
+                        calib: calib_toks,
+                        threads,
+                        ..Default::default()
+                    },
+                )?;
+                (img, rep, final_experts)
+            } else {
+                let opts = rie_core::convert::MoefyOptions { n_expert: experts, n_used: used, calib: calib_toks, threads, ..Default::default() };
+                let (img, rep) = rie_core::convert::moefy(g, &opts)?;
+                (img, rep, experts)
+            };
             std::fs::write(&output, &img)?;
             for r in &rep {
                 match r.routed_mass {
                     Some(m) => println!(
-                        "layer {:3}: {experts} experts × {} neurons, router keeps {:.1}% of activation mass",
+                        "layer {:3}: {final_experts} experts × {} neurons, router keeps {:.1}% of activation mass",
                         r.layer,
                         r.expert_size,
                         100.0 * m
                     ),
-                    None => println!("layer {:3}: {experts} experts × {} neurons (data-free router)", r.layer, r.expert_size),
+                    None => println!("layer {:3}: {final_experts} experts × {} neurons (data-free router)", r.layer, r.expert_size),
                 }
             }
-            println!("wrote {}: feed-forward compute per token is now {used}/{experts} of the dense model", output.display());
+            println!("wrote {}: feed-forward compute per token is now {used}/{final_experts} of the experts", output.display());
         }
         Cmd::Perplexity { common, file, windows } => {
             let mut e = build_engine(&common, open_model(&common)?)?;

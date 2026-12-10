@@ -24,6 +24,7 @@ pub mod engine;
 pub mod error;
 pub mod gguf;
 pub mod kernels;
+pub mod lora;
 pub mod memory;
 pub mod model;
 pub mod ops;

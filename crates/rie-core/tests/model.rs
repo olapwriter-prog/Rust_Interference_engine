@@ -554,3 +554,395 @@ fn layer_streaming_gives_identical_results() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn lora_adapter_matches_merged_f32_weights() {
+    use rie_core::gguf::writer::GgufWriter;
+    use rie_core::gguf::Value;
+    use rie_core::lora::LoraAdapter;
+    use rie_core::testing::Rng;
+
+    let (nv, e, nl, nh, nkv, hd, ff, r, alpha) = (64usize, 64, 2, 2, 2, 32, 128, 2, 4.0f32);
+    let qd = nh * hd;
+    let kvd = nkv * hd;
+    let mut rng = Rng::new(42);
+
+    // Base and LoRA matrices for layer 0 attn_q, attn_output, ffn_gate, ffn_down
+    let aq_a = rng.vec(r * e, 0.2);
+    let aq_b = rng.vec(qd * r, 0.2);
+    let ao_a = rng.vec(r * qd, 0.2);
+    let ao_b = rng.vec(e * r, 0.2);
+    let fg_a = rng.vec(r * e, 0.2);
+    let fg_b = rng.vec(ff * r, 0.2);
+    let fd_a = rng.vec(r * ff, 0.2);
+    let fd_b = rng.vec(e * r, 0.2);
+
+    let merge = |w: &[f32], a: &[f32], b: &[f32], n_out: usize, n_in: usize| -> Vec<f32> {
+        let s = alpha / r as f32;
+        let mut out = w.to_vec();
+        for o in 0..n_out {
+            for i in 0..n_in {
+                let mut d = 0.0f32;
+                for k in 0..r {
+                    d += b[o * r + k] * a[k * n_in + i];
+                }
+                out[o * n_in + i] += s * d;
+            }
+        }
+        out
+    };
+
+    let mk_model = |merged: bool| -> Vec<u8> {
+        let mut mr = Rng::new(99);
+        let mut w = GgufWriter::new();
+        let s = |v: &str| Value::String(v.to_string());
+        let fbytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        w.kv("general.architecture", s("llama"));
+        w.kv("llama.embedding_length", Value::U32(e as u32));
+        w.kv("llama.block_count", Value::U32(nl as u32));
+        w.kv("llama.attention.head_count", Value::U32(nh as u32));
+        w.kv("llama.attention.head_count_kv", Value::U32(nkv as u32));
+        w.kv("llama.attention.key_length", Value::U32(hd as u32));
+        w.kv("llama.attention.value_length", Value::U32(hd as u32));
+        w.kv("llama.feed_forward_length", Value::U32(ff as u32));
+        w.kv("llama.context_length", Value::U32(64));
+        w.kv("llama.rope.dimension_count", Value::U32(hd as u32));
+        w.kv("llama.rope.freq_base", Value::F32(10000.0));
+        w.kv("llama.attention.layer_norm_rms_epsilon", Value::F32(1e-6));
+        let tokens: Vec<Value> = (0..nv).map(|i| Value::String(format!("t{i}"))).collect();
+        let scores: Vec<Value> = (0..nv).map(|i| Value::F32(-(i as f32))).collect();
+        let types: Vec<Value> = vec![Value::I32(1); nv];
+        w.kv("tokenizer.ggml.model", s("llama"));
+        w.kv("tokenizer.ggml.tokens", Value::Array(tokens));
+        w.kv("tokenizer.ggml.scores", Value::Array(scores));
+        w.kv("tokenizer.ggml.token_type", Value::Array(types));
+
+        let te = mr.vec(nv * e, 0.1);
+        let on: Vec<f32> = (0..e).map(|_| 1.0).collect();
+        let outm = mr.vec(nv * e, 0.1);
+        w.tensor("token_embd.weight", &[e as u64, nv as u64], GgmlType::F32, fbytes(&te));
+        w.tensor("output_norm.weight", &[e as u64], GgmlType::F32, fbytes(&on));
+        w.tensor("output.weight", &[e as u64, nv as u64], GgmlType::F32, fbytes(&outm));
+        for il in 0..nl {
+            let p = |k: &str| format!("blk.{il}.{k}");
+            w.tensor(&p("attn_norm.weight"), &[e as u64], GgmlType::F32, fbytes(&on));
+            let wq0 = mr.vec(qd * e, 0.1);
+            let wq = if merged && il == 0 { merge(&wq0, &aq_a, &aq_b, qd, e) } else { wq0 };
+            w.tensor(&p("attn_q.weight"), &[e as u64, qd as u64], GgmlType::F32, fbytes(&wq));
+            w.tensor(&p("attn_k.weight"), &[e as u64, kvd as u64], GgmlType::F32, fbytes(&mr.vec(kvd * e, 0.1)));
+            w.tensor(&p("attn_v.weight"), &[e as u64, kvd as u64], GgmlType::F32, fbytes(&mr.vec(kvd * e, 0.1)));
+            let wo0 = mr.vec(e * qd, 0.1);
+            let wo = if merged && il == 0 { merge(&wo0, &ao_a, &ao_b, e, qd) } else { wo0 };
+            w.tensor(&p("attn_output.weight"), &[qd as u64, e as u64], GgmlType::F32, fbytes(&wo));
+            w.tensor(&p("ffn_norm.weight"), &[e as u64], GgmlType::F32, fbytes(&on));
+            let fg0 = mr.vec(ff * e, 0.1);
+            let fg = if merged && il == 0 { merge(&fg0, &fg_a, &fg_b, ff, e) } else { fg0 };
+            w.tensor(&p("ffn_gate.weight"), &[e as u64, ff as u64], GgmlType::F32, fbytes(&fg));
+            w.tensor(&p("ffn_up.weight"), &[e as u64, ff as u64], GgmlType::F32, fbytes(&mr.vec(ff * e, 0.1)));
+            let fd0 = mr.vec(e * ff, 0.1);
+            let fd = if merged && il == 0 { merge(&fd0, &fd_a, &fd_b, e, ff) } else { fd0 };
+            w.tensor(&p("ffn_down.weight"), &[ff as u64, e as u64], GgmlType::F32, fbytes(&fd));
+        }
+        w.to_bytes()
+    };
+
+    let mut aw = GgufWriter::new();
+    let fbytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    aw.kv("adapter.lora.alpha", Value::F32(alpha));
+    aw.tensor("blk.0.attn_q.weight.lora_a", &[e as u64, r as u64], GgmlType::F32, fbytes(&aq_a));
+    aw.tensor("blk.0.attn_q.weight.lora_b", &[r as u64, qd as u64], GgmlType::F32, fbytes(&aq_b));
+    aw.tensor("blk.0.attn_output.weight.lora_a", &[qd as u64, r as u64], GgmlType::F32, fbytes(&ao_a));
+    aw.tensor("blk.0.attn_output.weight.lora_b", &[r as u64, e as u64], GgmlType::F32, fbytes(&ao_b));
+    aw.tensor("blk.0.ffn_gate.weight.lora_a", &[e as u64, r as u64], GgmlType::F32, fbytes(&fg_a));
+    aw.tensor("blk.0.ffn_gate.weight.lora_b", &[r as u64, ff as u64], GgmlType::F32, fbytes(&fg_b));
+    aw.tensor("blk.0.ffn_down.weight.lora_a", &[ff as u64, r as u64], GgmlType::F32, fbytes(&fd_a));
+    aw.tensor("blk.0.ffn_down.weight.lora_b", &[r as u64, e as u64], GgmlType::F32, fbytes(&fd_b));
+    let apath = std::env::temp_dir().join(format!("rie-lora-merge-{}.gguf", std::process::id()));
+    std::fs::write(&apath, aw.to_bytes()).unwrap();
+    let lora = Arc::new(LoraAdapter::load(&apath, nl).unwrap());
+    let _ = std::fs::remove_file(&apath);
+
+    let (m_base, _) = load_model_from(Arc::new(GgufFile::from_bytes(mk_model(false)).unwrap())).unwrap();
+    let (m_merged, _) = load_model_from(Arc::new(GgufFile::from_bytes(mk_model(true)).unwrap())).unwrap();
+    let pool = Arc::new(ThreadPool::new(PoolConfig { n_threads: 2, cores: vec![], spin: Duration::from_micros(20) }));
+    let mut b_lora = CpuBackend::new(m_base, pool.clone(), 32, 8);
+    let mut b_merged = CpuBackend::new(m_merged, pool, 32, 8);
+    b_lora.set_lora(Some(lora));
+
+    let (mut l_lora, mut l_merged) = (vec![0.0; nv], vec![0.0; nv]);
+    b_lora.forward(&[1, 5, 9, 2], 0, false, &mut l_lora).unwrap();
+    b_merged.forward(&[1, 5, 9, 2], 0, false, &mut l_merged).unwrap();
+    let err = max_rel_err(&l_lora, &l_merged);
+    assert!(err < 1e-4, "LoRA forward vs merged weights max_rel_err = {err}");
+
+    b_lora.forward(&[7, 3], 4, false, &mut l_lora).unwrap();
+    b_merged.forward(&[7, 3], 4, false, &mut l_merged).unwrap();
+    let err2 = max_rel_err(&l_lora, &l_merged);
+    assert!(err2 < 1e-4, "LoRA decode step vs merged weights max_rel_err = {err2}");
+}
+
+#[test]
+fn qwen35_and_qwen35moe_forward_and_lora() {
+    use rie_core::gguf::writer::GgufWriter;
+    use rie_core::gguf::Value;
+    use rie_core::lora::LoraAdapter;
+    use rie_core::testing::Rng;
+
+    let build_qwen35 = |moe: bool| -> Vec<u8> {
+        let arch = if moe { "qwen35moe" } else { "qwen35" };
+        let (nv, e, nl, nh, nkv, hd, ff, n_exp, n_used, fx) = (64usize, 64, 4, 2, 2, 32, 128, 4, 2, 64);
+        let (nk_h, nv_h, dk, dv, k_sz) = (2usize, 4usize, 16usize, 16usize, 4usize);
+        let (_kd, vd, cd) = (nk_h * dk, nv_h * dv, 2 * nk_h * dk + nv_h * dv);
+        let (qd, kvd) = (nh * hd, nkv * hd);
+        let mut rng = Rng::new(if moe { 77 } else { 55 });
+        let fbytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let norm = |rng: &mut Rng, n: usize| -> Vec<u8> { fbytes(&(0..n).map(|_| 1.0 + 0.05 * rng.sym()).collect::<Vec<_>>()) };
+
+        let mut w = GgufWriter::new();
+        let s = |v: &str| Value::String(v.to_string());
+        w.kv("general.architecture", s(arch));
+        w.kv(&format!("{arch}.embedding_length"), Value::U32(e as u32));
+        w.kv(&format!("{arch}.block_count"), Value::U32(nl as u32));
+        w.kv(&format!("{arch}.attention.head_count"), Value::U32(nh as u32));
+        w.kv(&format!("{arch}.attention.head_count_kv"), Value::U32(nkv as u32));
+        w.kv(&format!("{arch}.attention.key_length"), Value::U32(hd as u32));
+        w.kv(&format!("{arch}.attention.value_length"), Value::U32(hd as u32));
+        w.kv(&format!("{arch}.feed_forward_length"), Value::U32(ff as u32));
+        w.kv(&format!("{arch}.context_length"), Value::U32(64));
+        w.kv(&format!("{arch}.rope.dimension_count"), Value::U32(hd as u32));
+        w.kv(&format!("{arch}.rope.freq_base"), Value::F32(10000.0));
+        w.kv(&format!("{arch}.attention.layer_norm_rms_epsilon"), Value::F32(1e-6));
+        w.kv(&format!("{arch}.ssm.conv_kernel"), Value::U32(k_sz as u32));
+        w.kv(&format!("{arch}.ssm.state_size"), Value::U32(dk as u32));
+        w.kv(&format!("{arch}.ssm.group_count"), Value::U32(nk_h as u32));
+        w.kv(&format!("{arch}.ssm.time_step_rank"), Value::U32(nv_h as u32));
+        w.kv(&format!("{arch}.ssm.inner_size"), Value::U32(vd as u32));
+        w.kv(&format!("{arch}.full_attention_interval"), Value::U32(2));
+        if moe {
+            w.kv(&format!("{arch}.expert_count"), Value::U32(n_exp as u32));
+            w.kv(&format!("{arch}.expert_used_count"), Value::U32(n_used as u32));
+            w.kv(&format!("{arch}.expert_feed_forward_length"), Value::U32(fx as u32));
+        }
+
+        let tokens: Vec<Value> = (0..nv).map(|i| Value::String(format!("q{i}"))).collect();
+        let scores: Vec<Value> = (0..nv).map(|i| Value::F32(-(i as f32))).collect();
+        let types: Vec<Value> = vec![Value::I32(1); nv];
+        w.kv("tokenizer.ggml.model", s("llama"));
+        w.kv("tokenizer.ggml.tokens", Value::Array(tokens));
+        w.kv("tokenizer.ggml.scores", Value::Array(scores));
+        w.kv("tokenizer.ggml.token_type", Value::Array(types));
+
+        w.tensor("token_embd.weight", &[e as u64, nv as u64], GgmlType::F32, fbytes(&rng.vec(nv * e, 0.1)));
+        w.tensor("output_norm.weight", &[e as u64], GgmlType::F32, norm(&mut rng, e));
+        w.tensor("output.weight", &[e as u64, nv as u64], GgmlType::F32, fbytes(&rng.vec(nv * e, 0.1)));
+
+        for il in 0..nl {
+            let p = |k: &str| format!("blk.{il}.{k}");
+            w.tensor(&p("attn_norm.weight"), &[e as u64], GgmlType::F32, norm(&mut rng, e));
+            if (il + 1) % 2 != 0 {
+                w.tensor(&p("attn_qkv.weight"), &[e as u64, cd as u64], GgmlType::F32, fbytes(&rng.vec(cd * e, 0.1)));
+                w.tensor(&p("attn_gate.weight"), &[e as u64, vd as u64], GgmlType::F32, fbytes(&rng.vec(vd * e, 0.1)));
+                w.tensor(&p("ssm_beta.weight"), &[e as u64, nv_h as u64], GgmlType::F32, fbytes(&rng.vec(nv_h * e, 0.1)));
+                w.tensor(&p("ssm_alpha.weight"), &[e as u64, nv_h as u64], GgmlType::F32, fbytes(&rng.vec(nv_h * e, 0.1)));
+                w.tensor(&p("ssm_conv1d.weight"), &[k_sz as u64, cd as u64], GgmlType::F32, fbytes(&rng.vec(cd * k_sz, 0.1)));
+                w.tensor(&p("ssm_dt.bias"), &[nv_h as u64], GgmlType::F32, fbytes(&rng.vec(nv_h, 0.1)));
+                w.tensor(&p("ssm_a"), &[nv_h as u64], GgmlType::F32, fbytes(&rng.vec(nv_h, 0.1)));
+                w.tensor(&p("ssm_norm.weight"), &[dv as u64], GgmlType::F32, norm(&mut rng, dv));
+                w.tensor(&p("ssm_out.weight"), &[vd as u64, e as u64], GgmlType::F32, fbytes(&rng.vec(e * vd, 0.1)));
+            } else {
+                w.tensor(&p("attn_q.weight"), &[e as u64, (2 * qd) as u64], GgmlType::F32, fbytes(&rng.vec(2 * qd * e, 0.1)));
+                w.tensor(&p("attn_k.weight"), &[e as u64, kvd as u64], GgmlType::F32, fbytes(&rng.vec(kvd * e, 0.1)));
+                w.tensor(&p("attn_v.weight"), &[e as u64, kvd as u64], GgmlType::F32, fbytes(&rng.vec(kvd * e, 0.1)));
+                w.tensor(&p("attn_q_norm.weight"), &[hd as u64], GgmlType::F32, norm(&mut rng, hd));
+                w.tensor(&p("attn_k_norm.weight"), &[hd as u64], GgmlType::F32, norm(&mut rng, hd));
+                w.tensor(&p("attn_output.weight"), &[qd as u64, e as u64], GgmlType::F32, fbytes(&rng.vec(e * qd, 0.1)));
+            }
+            w.tensor(&p("ffn_norm.weight"), &[e as u64], GgmlType::F32, norm(&mut rng, e));
+            if moe {
+                w.tensor(&p("ffn_gate_inp.weight"), &[e as u64, n_exp as u64], GgmlType::F32, fbytes(&rng.vec(n_exp * e, 0.3)));
+                w.tensor(&p("ffn_gate_exps.weight"), &[e as u64, fx as u64, n_exp as u64], GgmlType::F32, fbytes(&rng.vec(n_exp * fx * e, 0.1)));
+                w.tensor(&p("ffn_up_exps.weight"), &[e as u64, fx as u64, n_exp as u64], GgmlType::F32, fbytes(&rng.vec(n_exp * fx * e, 0.1)));
+                w.tensor(&p("ffn_down_exps.weight"), &[fx as u64, e as u64, n_exp as u64], GgmlType::F32, fbytes(&rng.vec(n_exp * e * fx, 0.1)));
+            } else {
+                w.tensor(&p("ffn_gate.weight"), &[e as u64, ff as u64], GgmlType::F32, fbytes(&rng.vec(ff * e, 0.1)));
+                w.tensor(&p("ffn_up.weight"), &[e as u64, ff as u64], GgmlType::F32, fbytes(&rng.vec(ff * e, 0.1)));
+                w.tensor(&p("ffn_down.weight"), &[ff as u64, e as u64], GgmlType::F32, fbytes(&rng.vec(e * ff, 0.1)));
+            }
+        }
+        w.to_bytes()
+    };
+
+    for moe in [false, true] {
+        let (model, tok) = load_model_from(Arc::new(GgufFile::from_bytes(build_qwen35(moe)).unwrap())).unwrap();
+        assert!(model.cfg.delta.is_some());
+        assert_eq!(model.cfg.layer_is_linear, vec![true, false, true, false]);
+        let pool = Arc::new(ThreadPool::new(PoolConfig { n_threads: 2, cores: vec![], spin: Duration::from_micros(20) }));
+        let tokens = [1u32, 7, 13, 21, 5, 9];
+        let nv = model.cfg.n_vocab;
+
+        let mut b_batch = CpuBackend::new(model.clone(), pool.clone(), 32, 8);
+        let mut l_batch = vec![0.0; nv];
+        b_batch.forward(&tokens[..4], 0, false, &mut l_batch).unwrap();
+        b_batch.forward(&tokens[4..], 4, false, &mut l_batch).unwrap();
+
+        let mut b_step = CpuBackend::new(model.clone(), pool, 32, 8);
+        let mut l_step = vec![0.0; nv];
+        for (p, &t) in tokens.iter().enumerate() {
+            b_step.forward(&[t], p, false, &mut l_step).unwrap();
+        }
+        assert!(l_batch.iter().all(|v| v.is_finite()));
+        let err = max_rel_err(&l_batch, &l_step);
+        assert!(err < 1e-4, "qwen35 (moe={moe}) batched vs single-step err = {err}");
+
+        // Engine prefix mismatch resets recurrent DeltaNet state properly
+        let mut eng = Engine::with_backend(model, tok, Box::new(b_step));
+        eng.eval_tokens(&tokens).unwrap();
+        let diverged = [1u32, 7, 13, 42, 5, 9];
+        eng.eval_tokens(&diverged).unwrap();
+        let after_diverge = eng.logits().to_vec();
+        eng.reset();
+        eng.eval_tokens(&diverged).unwrap();
+        assert!(max_rel_err(&after_diverge, eng.logits()) < 1e-5);
+    }
+
+    // Apply LoRA targeting DeltaNet + gated full-attention projections on qwen35
+    let (model, _) = load_model_from(Arc::new(GgufFile::from_bytes(build_qwen35(false)).unwrap())).unwrap();
+    let pool = Arc::new(ThreadPool::new(PoolConfig { n_threads: 2, cores: vec![], spin: Duration::from_micros(20) }));
+    let mut b = CpuBackend::new(model.clone(), pool, 32, 8);
+    let mut base_out = vec![0.0; 64];
+    b.forward(&[1, 2, 3], 0, false, &mut base_out).unwrap();
+
+    let (e, cd, vd, qd) = (64usize, 128usize, 64usize, 64usize);
+    let mut aw = GgufWriter::new();
+    let ones = |n: usize| -> Vec<u8> { (0..n).flat_map(|_| 0.1f32.to_le_bytes()).collect() };
+    aw.kv("adapter.lora.alpha", Value::F32(8.0));
+    aw.tensor("blk.0.attn_qkv.weight.lora_a", &[e as u64, 2], GgmlType::F32, ones(2 * e));
+    aw.tensor("blk.0.attn_qkv.weight.lora_b", &[2, cd as u64], GgmlType::F32, ones(cd * 2));
+    aw.tensor("blk.0.ssm_out.weight.lora_a", &[vd as u64, 2], GgmlType::F32, ones(2 * vd));
+    aw.tensor("blk.0.ssm_out.weight.lora_b", &[2, e as u64], GgmlType::F32, ones(e * 2));
+    aw.tensor("blk.1.attn_q.weight.lora_a", &[e as u64, 2], GgmlType::F32, ones(2 * e));
+    aw.tensor("blk.1.attn_q.weight.lora_b", &[2, (2 * qd) as u64], GgmlType::F32, ones(2 * qd * 2));
+    let apath = std::env::temp_dir().join(format!("rie-qwen35-lora-{}.gguf", std::process::id()));
+    std::fs::write(&apath, aw.to_bytes()).unwrap();
+    let lora = Arc::new(LoraAdapter::load(&apath, 4).unwrap());
+    let _ = std::fs::remove_file(&apath);
+
+    b.set_lora(Some(lora));
+    let mut adapted_out = vec![0.0; 64];
+    b.forward(&[1, 2, 3], 0, false, &mut adapted_out).unwrap();
+    assert!(adapted_out.iter().all(|v| v.is_finite()));
+    assert!(max_rel_err(&adapted_out, &base_out) > 1e-3, "LoRA should visibly alter qwen35 output");
+}
+
+#[test]
+fn moe_streaming_lookahead_gives_identical_results() {
+    let mut spec = SyntheticSpec::tiny("qwen3moe", GgmlType::Q4_0);
+    spec.n_layer = 4;
+    let path = std::env::temp_dir().join(format!("rie-moe-stream-{}.gguf", std::process::id()));
+    std::fs::write(&path, spec.build()).unwrap();
+    let (model, _) = rie_core::engine::load_model(&path).unwrap();
+    let pool = Arc::new(ThreadPool::new(PoolConfig { n_threads: 2, cores: vec![], spin: Duration::from_micros(50) }));
+    let mut a = CpuBackend::new(model.clone(), pool.clone(), 32, 4);
+    let mut b = CpuBackend::new(model.clone(), pool, 32, 4);
+    b.set_streaming(true);
+    let nv = spec.n_vocab;
+    let (mut la, mut lb) = (vec![0.0; nv], vec![0.0; nv]);
+    for (pos, chunk) in [[1u32, 5, 9, 2], [7, 3, 8, 4]].iter().enumerate() {
+        a.forward(chunk, pos * 4, false, &mut la).unwrap();
+        b.forward(chunk, pos * 4, false, &mut lb).unwrap();
+        assert_eq!(la, lb);
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn lora_bundle_routes_and_moefy_lora_fuses_existing_moe_experts() {
+    use rie_core::convert::{load_lora_specs, moefy_lora, MoefyLoraOptions};
+    use rie_core::gguf::writer::GgufWriter;
+    use rie_core::gguf::Value;
+    use rie_core::lora::{LoraAdapter, LoraRouter, LoraSelection};
+
+    // 1. Existing MoE model + per-expert LoRA (`ffn_gate_exps.{ex}`) matches merged MoE via moefy_lora
+    let mut spec = SyntheticSpec::tiny("qwen3moe", GgmlType::F32);
+    spec.n_expert = 4;
+    spec.n_expert_used = 2;
+    spec.n_ff_exp = 64;
+    let base_gguf = Arc::new(GgufFile::from_bytes(spec.build()).unwrap());
+    let (e, fx, nl) = (spec.n_embd, spec.n_ff_exp, spec.n_layer);
+
+    let mut aw = GgufWriter::new();
+    aw.kv("adapter.lora.alpha", Value::F32(4.0));
+    let f = |n: usize, k: f32| (0..n).flat_map(|i| (k * ((i % 5) as f32 - 2.0) * 0.05).to_le_bytes()).collect::<Vec<u8>>();
+    for il in 0..nl {
+        for ex in 0..2 {
+            aw.tensor(&format!("blk.{il}.ffn_gate_exps.{ex}.weight.lora_a"), &[e as u64, 2], GgmlType::F32, f(2 * e, (ex + 1) as f32));
+            aw.tensor(&format!("blk.{il}.ffn_gate_exps.{ex}.weight.lora_b"), &[2, fx as u64], GgmlType::F32, f(fx * 2, 1.0));
+            aw.tensor(&format!("blk.{il}.ffn_down_exps.{ex}.weight.lora_a"), &[fx as u64, 2], GgmlType::F32, f(2 * fx, 1.0));
+            aw.tensor(&format!("blk.{il}.ffn_down_exps.{ex}.weight.lora_b"), &[2, e as u64], GgmlType::F32, f(e * 2, 1.0));
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("rie-moe-lora-int-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("experts/g0")).unwrap();
+    std::fs::create_dir_all(dir.join("experts/g1")).unwrap();
+    let apath = dir.join("experts/g0/adapter.gguf");
+    std::fs::write(&apath, aw.to_bytes()).unwrap();
+
+    let (base_m, base_tok) = load_model_from(base_gguf.clone()).unwrap();
+    let pool = Arc::new(ThreadPool::new(PoolConfig { n_threads: 2, cores: vec![], spin: Duration::from_micros(20) }));
+    let mut unmerged = CpuBackend::new(base_m.clone(), pool.clone(), 32, 8);
+    let ad0 = Arc::new(LoraAdapter::load(&apath, nl).unwrap());
+    unmerged.set_lora(Some(ad0));
+    let mut l_unmerged = vec![0.0; spec.n_vocab];
+    unmerged.forward(&[1, 3, 5, 7], 0, false, &mut l_unmerged).unwrap();
+
+    let specs = load_lora_specs(&[apath.clone()], nl).unwrap();
+    let (fused_bytes, _) = moefy_lora(
+        base_gguf,
+        &MoefyLoraOptions { specs, n_expert: None, n_used: 2, calib: None, threads: 2, kmeans_iters: 4 },
+    )
+    .unwrap();
+    let (fused_m, _) = load_model_from(Arc::new(GgufFile::from_bytes(fused_bytes).unwrap())).unwrap();
+    let mut fused_be = CpuBackend::new(fused_m, pool.clone(), 32, 8);
+    let mut l_fused = vec![0.0; spec.n_vocab];
+    fused_be.forward(&[1, 3, 5, 7], 0, false, &mut l_fused).unwrap();
+    assert!(max_rel_err(&l_fused, &l_unmerged) < 1e-4, "fused MoE+LoRA vs runtime MoE+LoRA mismatch");
+
+    // 2. Engine with LoraBundle automatically switches expert per prompt
+    let apath1 = dir.join("experts/g1/adapter.gguf");
+    let mut aw1 = GgufWriter::new();
+    aw1.kv("adapter.lora.alpha", Value::F32(8.0));
+    aw1.tensor("blk.0.ffn_gate_exps.2.weight.lora_a", &[e as u64, 2], GgmlType::F32, f(2 * e, 2.0));
+    aw1.tensor("blk.0.ffn_gate_exps.2.weight.lora_b", &[2, fx as u64], GgmlType::F32, f(fx * 2, 2.0));
+    std::fs::write(&apath1, aw1.to_bytes()).unwrap();
+
+    let p0 = [1u32, 11, 12, 13];
+    let p1 = [1u32, 21, 22, 23];
+    let dim = 32usize;
+    let r = LoraRouter {
+        feature: "tfidf_hash_v1".into(),
+        dim,
+        idf: vec![1.0; dim],
+        centroids: vec![],
+        names: vec![],
+        experts: vec![],
+        fallback: None,
+        min_similarity: 0.2,
+    };
+    let c0 = r.features(&p0).iter().map(|v| format!("{v:.6}")).collect::<Vec<_>>().join(",");
+    let c1 = r.features(&p1).iter().map(|v| format!("{v:.6}")).collect::<Vec<_>>().join(",");
+    let rjson = format!(
+        "{{\"feature\":\"tfidf_hash_v1\",\"dim\":{dim},\"min_similarity\":0.2,\"fallback\":\"g0\",\"names\":[\"g0\",\"g1\"],\"experts\":[\"g0\",\"g1\"],\"idf\":[{idf}],\"centroids\":[[{c0}],[{c1}]]}}",
+        idf = vec!["1.0"; dim].join(",")
+    );
+    std::fs::write(dir.join("router.json"), rjson).unwrap();
+
+    let sel = LoraSelection::load(&dir, nl).unwrap();
+    let mut eng = Engine::with_backend(base_m, base_tok, Box::new(CpuBackend::new(load_model_from(Arc::new(GgufFile::from_bytes(spec.build()).unwrap())).unwrap().0, pool, 32, 8)));
+    eng.set_lora_selection(Some(sel)).unwrap();
+    eng.eval_tokens(&p0).unwrap();
+    assert_eq!(eng.active_lora_expert(), Some("g0"));
+    eng.eval_tokens(&p1).unwrap();
+    assert_eq!(eng.active_lora_expert(), Some("g1"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

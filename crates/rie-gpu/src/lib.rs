@@ -235,6 +235,9 @@ const P_LOGITS: usize = 13;
 
 impl GpuBackend {
     pub fn new(model: Arc<Model>, cfg: GpuConfig) -> Result<Self> {
+        if model.cfg.delta.is_some() {
+            return Err(Error::Unsupported("Qwen3.5 Gated DeltaNet requires the CPU backend".into()));
+        }
         let gerr = |e: &dyn std::fmt::Display| Error::Runtime(format!("GPU: {e}"));
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {

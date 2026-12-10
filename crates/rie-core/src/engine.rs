@@ -5,6 +5,7 @@ use crate::chat::{ChatTemplate, Message};
 use crate::cpu::CpuTopology;
 use crate::error::{bail, Error, Result};
 use crate::gguf::GgufFile;
+use crate::lora::{active_adapter_path, LayerLoraTrace, LoraAdapter, LoraBundle, LoraCandidateScore, LoraEngagementTrace, LoraSelection};
 use crate::model::cpu::{CpuBackend, KvType};
 use crate::model::{Backend, Model};
 use crate::rl::{AdapterConfig, CorrectionExperts, Step};
@@ -167,6 +168,15 @@ pub struct Engine {
     /// Tokens whose K/V are currently in the cache, in order.
     cached: Vec<u32>,
     logits: Vec<f32>,
+    /// Routed LoRA-MoE bundle (`router.json` + `experts/*/adapter.gguf`).
+    lora_bundle: Option<Arc<LoraBundle>>,
+    /// Currently attached single LoRA adapter (or chosen bundle expert) for introspection.
+    active_lora: Option<Arc<LoraAdapter>>,
+    /// Expert name currently active when routing through `lora_bundle` (`Some("")` = base fallback).
+    active_expert: Option<String>,
+    last_route_group: Option<String>,
+    last_route_similarity: f32,
+    last_route_scores: Vec<LoraCandidateScore>,
     pub template: ChatTemplate,
 }
 
@@ -199,6 +209,7 @@ pub fn make_pool(cfg: &EngineConfig) -> Arc<ThreadPool> {
 impl Engine {
     /// Load a GGUF model on the CPU backend.
     pub fn load(path: impl AsRef<Path>, cfg: EngineConfig) -> Result<Self> {
+        let path = path.as_ref();
         let (model, tokenizer) = load_model(path)?;
         if cfg.mlock {
             model.gguf.lock_in_memory();
@@ -207,7 +218,12 @@ impl Engine {
         let pool = make_pool(&cfg);
         let mut backend = CpuBackend::with_kv_type(model.clone(), pool, n_ctx, cfg.n_batch, cfg.kv_type);
         backend.set_streaming(cfg.stream_layers);
-        Ok(Self::with_backend(model, tokenizer, Box::new(backend)))
+        let mut eng = Self::with_backend(model, tokenizer, Box::new(backend));
+        if let Some(lora_path) = active_adapter_path(path) {
+            let sel = LoraSelection::load(&lora_path, eng.model.cfg.n_layer)?;
+            eng.set_lora_selection(Some(sel))?;
+        }
+        Ok(eng)
     }
 
     pub fn with_backend(model: Arc<Model>, tokenizer: Arc<Tokenizer>, backend: Box<dyn Backend>) -> Self {
@@ -221,6 +237,12 @@ impl Engine {
             trajectory: Vec::new(),
             cached: Vec::new(),
             logits: vec![0.0; n_vocab],
+            lora_bundle: None,
+            active_lora: None,
+            active_expert: None,
+            last_route_group: None,
+            last_route_similarity: 0.0,
+            last_route_scores: Vec::new(),
             template,
         }
     }
@@ -240,6 +262,88 @@ impl Engine {
         self.cached.clear();
     }
 
+    /// Attach or clear a LoRA adapter (`adapter.gguf`) and clear cached state.
+    pub fn set_lora(&mut self, lora: Option<Arc<LoraAdapter>>) -> Result<()> {
+        self.lora_bundle = None;
+        self.active_lora = lora.clone();
+        self.active_expert = None;
+        self.last_route_group = None;
+        self.last_route_similarity = 0.0;
+        self.last_route_scores.clear();
+        self.backend.set_lora(lora)?;
+        self.reset();
+        Ok(())
+    }
+
+    /// Attach either a single LoRA adapter or a `router.json`-routed LoRA-MoE bundle.
+    pub fn set_lora_selection(&mut self, sel: Option<LoraSelection>) -> Result<()> {
+        match sel {
+            None => self.set_lora(None),
+            Some(LoraSelection::Single(a)) => self.set_lora(Some(a)),
+            Some(LoraSelection::Bundle(b)) => {
+                self.lora_bundle = Some(b);
+                self.active_lora = None;
+                self.active_expert = None;
+                self.last_route_group = None;
+                self.last_route_similarity = 0.0;
+                self.last_route_scores.clear();
+                self.backend.set_lora(None)?;
+                self.reset();
+                Ok(())
+            }
+        }
+    }
+
+    /// Expert name currently selected by the attached LoRA-MoE bundle (if any).
+    pub fn active_lora_expert(&self) -> Option<&str> {
+        self.active_expert.as_deref().filter(|s| !s.is_empty())
+    }
+
+    /// Detailed trace of which expert, layers, and projections were engaged on the active prompt.
+    pub fn engagement_trace(&self) -> LoraEngagementTrace {
+        let mode = if self.lora_bundle.is_some() {
+            "bundle"
+        } else if self.active_lora.is_some() {
+            "single"
+        } else {
+            "base"
+        };
+        let (rank, alpha, scale, adapted_layers) = match &self.active_lora {
+            Some(a) => (a.rank, a.alpha, a.scale, a.layer_traces()),
+            None => (0, 0.0, 0.0, Vec::new()),
+        };
+        let selected_expert = self.active_lora_expert().map(str::to_string);
+        let used_fallback = if let Some(b) = &self.lora_bundle {
+            self.last_route_group.is_none() || selected_expert.as_deref() == b.router.fallback.as_deref()
+        } else {
+            false
+        };
+        LoraEngagementTrace {
+            mode,
+            selected_expert,
+            selected_group: self.last_route_group.clone(),
+            similarity: self.last_route_similarity,
+            used_fallback,
+            rank,
+            alpha,
+            scale,
+            adapted_layers,
+            candidate_scores: self.last_route_scores.clone(),
+        }
+    }
+
+    /// Static ledger of every loaded LoRA expert and which layers/projections each was trained on.
+    pub fn lora_ledger(&self) -> std::collections::BTreeMap<String, Vec<LayerLoraTrace>> {
+        if let Some(b) = &self.lora_bundle {
+            return b.summary_ledger();
+        }
+        let mut out = std::collections::BTreeMap::new();
+        if let Some(a) = &self.active_lora {
+            out.insert("single".into(), a.layer_traces());
+        }
+        out
+    }
+
     pub fn tokenize(&self, text: &str, add_special: bool, parse_special: bool) -> Vec<u32> {
         self.tokenizer.encode(text, add_special, parse_special)
     }
@@ -255,6 +359,26 @@ impl Engine {
             bail!(Runtime, "prompt of {} tokens exceeds context window of {}", tokens.len(), self.backend.n_ctx());
         }
         let mut common = self.cached.iter().zip(tokens).take_while(|(a, b)| a == b).count();
+        // Route fresh prompts when using a LoRA-MoE bundle (skip re-routing mid-generation decode).
+        if let Some(bundle) = &self.lora_bundle {
+            if self.active_expert.is_none() || common < self.cached.len() {
+                let (route, scores, adapter) = bundle.route_adapter_scored(tokens);
+                let tag = route.expert.unwrap_or_default();
+                self.last_route_group = route.group.and_then(|g| bundle.router.names.get(g).cloned());
+                self.last_route_similarity = route.similarity;
+                self.last_route_scores = scores;
+                if self.active_expert.as_deref() != Some(tag.as_str()) {
+                    self.active_lora = adapter.clone();
+                    self.backend.set_lora(adapter)?;
+                    self.active_expert = Some(tag);
+                    common = 0;
+                }
+            }
+        }
+        // Recurrent DeltaNet state cannot roll back cleanly on partial prefix mismatch.
+        if self.model.cfg.delta.is_some() && common < self.cached.len() {
+            common = 0;
+        }
         // We need logits for the last token, so always re-evaluate at least one token.
         if common == tokens.len() {
             common -= 1;

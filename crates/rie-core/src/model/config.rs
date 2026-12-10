@@ -22,6 +22,10 @@ pub enum Arch {
     Qwen3Moe,
     /// Qwen1.5/Qwen2 mixture-of-experts with a shared expert.
     Qwen2Moe,
+    /// Qwen3.5 dense hybrid (Gated DeltaNet + gated full attention).
+    Qwen35,
+    /// Qwen3.5 mixture-of-experts hybrid.
+    Qwen35Moe,
 }
 
 impl Arch {
@@ -37,11 +41,35 @@ impl Arch {
             "granite" => Arch::Granite,
             "qwen3moe" => Arch::Qwen3Moe,
             "qwen2moe" => Arch::Qwen2Moe,
+            "qwen35" => Arch::Qwen35,
+            "qwen35moe" => Arch::Qwen35Moe,
             _ => return None,
         })
     }
     pub fn supported() -> &'static [&'static str] {
-        &["llama", "mistral", "qwen2", "qwen3", "phi3", "gemma", "gemma2", "gemma3", "granite", "qwen3moe", "qwen2moe"]
+        &["llama", "mistral", "qwen2", "qwen3", "phi3", "gemma", "gemma2", "gemma3", "granite", "qwen3moe", "qwen2moe", "qwen35", "qwen35moe"]
+    }
+}
+
+/// Hyper-parameters for Qwen3.5 Gated DeltaNet linear-attention layers.
+#[derive(Debug, Clone)]
+pub struct DeltaConfig {
+    pub conv_kernel: usize,
+    pub n_k_heads: usize,
+    pub n_v_heads: usize,
+    pub k_head_dim: usize,
+    pub v_head_dim: usize,
+}
+
+impl DeltaConfig {
+    pub fn key_dim(&self) -> usize {
+        self.n_k_heads * self.k_head_dim
+    }
+    pub fn value_dim(&self) -> usize {
+        self.n_v_heads * self.v_head_dim
+    }
+    pub fn conv_dim(&self) -> usize {
+        2 * self.key_dim() + self.value_dim()
     }
 }
 
@@ -90,6 +118,12 @@ pub struct ModelConfig {
     pub n_ff_exp: usize,
     /// Renormalize the selected experts' router probabilities.
     pub expert_norm_topk: bool,
+    /// Full-attention query projection outputs `[q | gate]` per head (Qwen3.5).
+    pub attn_output_gate: bool,
+    /// Gated DeltaNet configuration (Qwen3.5).
+    pub delta: Option<DeltaConfig>,
+    /// Per-layer mask: `true` for DeltaNet linear attention, `false` for full attention.
+    pub layer_is_linear: Vec<bool>,
 }
 
 impl ModelConfig {
@@ -158,8 +192,44 @@ impl ModelConfig {
 
         let rope_neox = matches!(
             arch,
-            Arch::Qwen2 | Arch::Qwen3 | Arch::Phi3 | Arch::Gemma | Arch::Gemma2 | Arch::Gemma3 | Arch::Qwen3Moe | Arch::Qwen2Moe
+            Arch::Qwen2
+                | Arch::Qwen3
+                | Arch::Phi3
+                | Arch::Gemma
+                | Arch::Gemma2
+                | Arch::Gemma3
+                | Arch::Qwen3Moe
+                | Arch::Qwen2Moe
+                | Arch::Qwen35
+                | Arch::Qwen35Moe
         );
+        let qwen35 = matches!(arch, Arch::Qwen35 | Arch::Qwen35Moe);
+        let (delta, layer_is_linear, attn_output_gate) = if qwen35 {
+            let conv_kernel = g.get_u64(&key("ssm.conv_kernel")).unwrap_or(4) as usize;
+            let k_head_dim = g.get_u64(&key("ssm.state_size")).unwrap_or(128) as usize;
+            let n_k_heads = g.get_u64(&key("ssm.group_count")).unwrap_or(16) as usize;
+            let n_v_heads = g.get_u64(&key("ssm.time_step_rank")).unwrap_or(32) as usize;
+            let inner = g.get_u64(&key("ssm.inner_size")).map(|v| v as usize).unwrap_or(n_v_heads * k_head_dim);
+            let v_head_dim = inner / n_v_heads.max(1);
+            let mut lin = vec![false; n_layer];
+            if let Some(arr) = g.get_arr(&key("attention.recurrent_layers")) {
+                for (i, v) in arr.iter().take(n_layer).enumerate() {
+                    lin[i] = v.as_bool().unwrap_or(false);
+                }
+            } else {
+                let interval = g.get_u64(&key("full_attention_interval")).unwrap_or(4) as usize;
+                for i in 0..n_layer {
+                    lin[i] = (i + 1) % interval.max(1) != 0;
+                }
+            }
+            (
+                Some(DeltaConfig { conv_kernel, n_k_heads, n_v_heads, k_head_dim, v_head_dim }),
+                lin,
+                true,
+            )
+        } else {
+            (None, vec![false; n_layer], false)
+        };
         let n_expert = g.get_u64(&key("expert_count")).unwrap_or(0) as usize;
         let n_expert_used = g.get_u64(&key("expert_used_count")).unwrap_or(2) as usize;
         let n_ff_exp = g.get_u64(&key("expert_feed_forward_length")).map(|v| v as usize).unwrap_or(n_ff);
@@ -243,6 +313,9 @@ impl ModelConfig {
             n_expert_used,
             n_ff_exp,
             expert_norm_topk,
+            attn_output_gate,
+            delta,
+            layer_is_linear,
         })
     }
 }

@@ -10,9 +10,100 @@
 //!   of the batch (and with `SMMLA` 2×2 register tiles on i8mm CPUs).
 
 use super::{has_mmla, has_x4, mmla_2x2, vec_dot, vec_dot_x4, ActRow};
+#[cfg(target_os = "macos")]
+use crate::quant::{dequantize_row, GgmlType};
 use crate::quant::{quantize_row_q8_k, ActFormat, BlockQ8K, BlockQ8_0, QK, QK_K};
 use crate::tensor::Weight;
 use crate::threadpool::ThreadPool;
+#[cfg(target_os = "macos")]
+use std::cell::RefCell;
+
+#[cfg(target_os = "macos")]
+#[link(name = "Accelerate", kind = "framework")]
+extern "C" {
+    fn cblas_sgemm(
+        order: i32,
+        trans_a: i32,
+        trans_b: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const f32,
+        lda: i32,
+        b: *const f32,
+        ldb: i32,
+        beta: f32,
+        c: *mut f32,
+        ldc: i32,
+    );
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static BLAS_TILE: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_os = "macos")]
+fn try_blas_f32_matmul(acts: &QuantActs, jobs: &mut [MatmulJob<'_>]) -> bool {
+    let n_tok = acts.n_tok;
+    if n_tok < 4 || !acts.have[0] {
+        return false;
+    }
+    if !jobs.iter().all(|j| matches!(j.w.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)) {
+        return false;
+    }
+    const CBLAS_ROW_MAJOR: i32 = 101;
+    const CBLAS_NO_TRANS: i32 = 111;
+    const CBLAS_TRANS: i32 = 112;
+    let k = acts.k;
+    let x_ptr = acts.f32.as_ptr();
+    for j in jobs.iter_mut() {
+        let rows = j.w.rows;
+        if rows == 0 {
+            continue;
+        }
+        if j.w.ty == GgmlType::F32 {
+            let w_ptr = j.w.data().as_ptr() as *const f32;
+            unsafe {
+                cblas_sgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_TRANS, n_tok as i32, rows as i32, k as i32, 1.0, x_ptr, k as i32, w_ptr, k as i32, 0.0, j.out.as_mut_ptr(), j.ld as i32);
+            }
+            continue;
+        }
+        let tile = (4 * 1024 * 1024 / (4 * k)).clamp(16, 512).min(rows);
+        BLAS_TILE.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.len() < tile * k {
+                buf.resize(tile * k, 0.0);
+            }
+            for r0 in (0..rows).step_by(tile) {
+                let n = (r0 + tile).min(rows) - r0;
+                for i in 0..n {
+                    dequantize_row(j.w.ty, j.w.row(r0 + i), &mut buf[i * k..(i + 1) * k]);
+                }
+                unsafe {
+                    cblas_sgemm(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_NO_TRANS,
+                        CBLAS_TRANS,
+                        n_tok as i32,
+                        n as i32,
+                        k as i32,
+                        1.0,
+                        x_ptr,
+                        k as i32,
+                        buf.as_ptr(),
+                        k as i32,
+                        0.0,
+                        j.out.as_mut_ptr().add(r0),
+                        j.ld as i32,
+                    );
+                }
+            }
+        });
+    }
+    true
+}
 
 /// Reusable buffers holding one batch of quantized activations.
 #[derive(Default)]
@@ -134,6 +225,10 @@ pub fn matmul(pool: &ThreadPool, acts: &QuantActs, w: &Weight, out: &mut [f32]) 
 
 /// Compute several matmuls sharing the same input activations in a single parallel region.
 pub fn matmul_multi(pool: &ThreadPool, acts: &QuantActs, jobs: &mut [MatmulJob<'_>]) {
+    #[cfg(target_os = "macos")]
+    if try_blas_f32_matmul(acts, jobs) {
+        return;
+    }
     let n_tok = acts.n_tok;
     let n_threads = pool.n_threads();
     // Chunking: aim for ~8 chunks per thread per matrix for load balance across

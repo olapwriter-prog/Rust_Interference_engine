@@ -16,6 +16,19 @@ use crate::quant::GgmlType;
 use crate::tensor::Weight;
 use std::sync::Arc;
 
+pub struct DeltaLayerWeights {
+    pub in_proj_qkv: Weight,
+    pub in_proj_z: Weight,
+    pub in_proj_b: Weight,
+    pub in_proj_a: Weight,
+    /// `[conv_dim × kernel]`
+    pub conv_w: Vec<f32>,
+    pub dt_bias: Vec<f32>,
+    pub a_log: Vec<f32>,
+    pub norm_w: Vec<f32>,
+    pub out_proj: Weight,
+}
+
 pub struct LayerWeights {
     pub attn_norm: Vec<f32>,
     pub wq: Weight,
@@ -28,6 +41,7 @@ pub struct LayerWeights {
     pub q_norm: Option<Vec<f32>>,
     pub k_norm: Option<Vec<f32>>,
     pub post_attn_norm: Option<Vec<f32>>,
+    pub delta: Option<DeltaLayerWeights>,
     pub ffn_norm: Vec<f32>,
     pub ffn: Ffn,
     pub post_ffn_norm: Option<Vec<f32>>,
@@ -81,8 +95,30 @@ impl Ffn {
 
 impl LayerWeights {
     pub fn all_weights(&self) -> Vec<&Weight> {
-        let mut v = vec![&self.wq, &self.wk, &self.wv, &self.wo];
+        let mut v = if let Some(d) = &self.delta {
+            vec![&d.in_proj_qkv, &d.in_proj_z, &d.in_proj_b, &d.in_proj_a, &d.out_proj]
+        } else {
+            vec![&self.wq, &self.wk, &self.wv, &self.wo]
+        };
         v.extend(self.ffn.weights());
+        v
+    }
+
+    pub fn non_routed_weights(&self) -> Vec<&Weight> {
+        let mut v = if let Some(d) = &self.delta {
+            vec![&d.in_proj_qkv, &d.in_proj_z, &d.in_proj_b, &d.in_proj_a, &d.out_proj]
+        } else {
+            vec![&self.wq, &self.wk, &self.wv, &self.wo]
+        };
+        match &self.ffn {
+            Ffn::Dense(d) => v.extend([&d.gate, &d.up, &d.down]),
+            Ffn::Moe(m) => {
+                v.push(&m.router);
+                if let Some(sh) = &m.shared {
+                    v.extend([&sh.gate, &sh.up, &sh.down]);
+                }
+            }
+        }
         v
     }
 }
@@ -133,16 +169,63 @@ impl Model {
         };
 
         let (q_dim, kv_dim) = (cfg.q_dim(), cfg.kv_dim());
+        let q_proj_rows = if cfg.attn_output_gate { 2 * q_dim } else { q_dim };
+        let empty_w = || unsafe { Weight::from_raw(GgmlType::F32, 0, cfg.n_embd, &[]) };
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{il}.{s}");
-            let (wq, wk, wv) = if let Some(qkv) = opt(&p("attn_qkv.weight"))? {
-                if qkv.rows != q_dim + 2 * kv_dim {
-                    bail!(Format, "fused qkv has {} rows, expected {}", qkv.rows, q_dim + 2 * kv_dim);
+            let is_linear = cfg.layer_is_linear.get(il).copied().unwrap_or(false);
+            let (wq, wk, wv, wo, delta) = if is_linear {
+                let dc = cfg.delta.as_ref().ok_or_else(|| Error::Missing("delta config".into()))?;
+                let (cd, vd, nv) = (dc.conv_dim(), dc.value_dim(), dc.n_v_heads);
+                let in_proj_qkv = get(&p("attn_qkv.weight"))?;
+                let in_proj_z = get(&p("attn_gate.weight"))?;
+                let in_proj_b = get(&p("ssm_beta.weight"))?;
+                let in_proj_a = get(&p("ssm_alpha.weight"))?;
+                let out_proj = get(&p("ssm_out.weight"))?;
+                for (name, w, rows, cols) in [
+                    ("attn_qkv", &in_proj_qkv, cd, cfg.n_embd),
+                    ("attn_gate", &in_proj_z, vd, cfg.n_embd),
+                    ("ssm_beta", &in_proj_b, nv, cfg.n_embd),
+                    ("ssm_alpha", &in_proj_a, nv, cfg.n_embd),
+                    ("ssm_out", &out_proj, cfg.n_embd, vd),
+                ] {
+                    if w.rows != rows || w.cols != cols {
+                        bail!(Format, "blk.{il}.{name}: shape {}x{}, expected {rows}x{cols}", w.rows, w.cols);
+                    }
                 }
-                (qkv.slice_rows(0, q_dim), qkv.slice_rows(q_dim, kv_dim), qkv.slice_rows(q_dim + kv_dim, kv_dim))
+                let conv_w = vec(&p("ssm_conv1d.weight"))?;
+                let dt_bias = vec(&p("ssm_dt.bias"))?;
+                let a_log = vec(&p("ssm_a"))?;
+                let norm_w = vec(&p("ssm_norm.weight"))?;
+                (
+                    empty_w(),
+                    empty_w(),
+                    empty_w(),
+                    empty_w(),
+                    Some(DeltaLayerWeights {
+                        in_proj_qkv,
+                        in_proj_z,
+                        in_proj_b,
+                        in_proj_a,
+                        conv_w,
+                        dt_bias,
+                        a_log,
+                        norm_w,
+                        out_proj,
+                    }),
+                )
             } else {
-                (get(&p("attn_q.weight"))?, get(&p("attn_k.weight"))?, get(&p("attn_v.weight"))?)
+                let (wq, wk, wv) = if let Some(qkv) = opt(&p("attn_qkv.weight"))? {
+                    if qkv.rows != q_proj_rows + 2 * kv_dim {
+                        bail!(Format, "fused qkv has {} rows, expected {}", qkv.rows, q_proj_rows + 2 * kv_dim);
+                    }
+                    (qkv.slice_rows(0, q_proj_rows), qkv.slice_rows(q_proj_rows, kv_dim), qkv.slice_rows(q_proj_rows + kv_dim, kv_dim))
+                } else {
+                    (get(&p("attn_q.weight"))?, get(&p("attn_k.weight"))?, get(&p("attn_v.weight"))?)
+                };
+                let wo = get(&p("attn_output.weight"))?;
+                (wq, wk, wv, wo, None)
             };
             let ffn = if let Some(router) = opt(&p("ffn_gate_inp.weight"))? {
                 let (ne, ff) = (cfg.n_expert, cfg.n_ff_exp);
@@ -204,16 +287,17 @@ impl Model {
             };
             let lw = LayerWeights {
                 attn_norm: vec(&p("attn_norm.weight"))?,
-                wo: get(&p("attn_output.weight"))?,
+                wo,
                 bq: opt_vec(&p("attn_q.bias"))?,
                 bk: opt_vec(&p("attn_k.bias"))?,
                 bv: opt_vec(&p("attn_v.bias"))?,
                 q_norm: opt_vec(&p("attn_q_norm.weight"))?,
                 k_norm: opt_vec(&p("attn_k_norm.weight"))?,
                 post_attn_norm: opt_vec(&p("post_attention_norm.weight"))?,
+                delta,
                 ffn_norm: match opt_vec(&p("ffn_norm.weight"))? {
                     Some(v) => v,
-                    None => bail!(Missing, "tensor {}", p("ffn_norm.weight")),
+                    None => vec(&p("post_attention_norm.weight"))?,
                 },
                 ffn,
                 post_ffn_norm: opt_vec(&p("post_ffw_norm.weight"))?,
@@ -221,16 +305,17 @@ impl Model {
                 wk,
                 wv,
             };
-            // Shape validation catches mismatched metadata early with a clear message.
-            let checks = [
-                ("attn_q", &lw.wq, q_dim, cfg.n_embd),
-                ("attn_k", &lw.wk, kv_dim, cfg.n_embd),
-                ("attn_v", &lw.wv, kv_dim, cfg.n_embd),
-                ("attn_output", &lw.wo, cfg.n_embd, q_dim),
-            ];
-            for (name, w, rows, cols) in checks {
-                if w.rows != rows || w.cols != cols {
-                    bail!(Format, "blk.{il}.{name}: shape {}x{}, expected {rows}x{cols}", w.rows, w.cols);
+            if lw.delta.is_none() {
+                let checks = [
+                    ("attn_q", &lw.wq, q_proj_rows, cfg.n_embd),
+                    ("attn_k", &lw.wk, kv_dim, cfg.n_embd),
+                    ("attn_v", &lw.wv, kv_dim, cfg.n_embd),
+                    ("attn_output", &lw.wo, cfg.n_embd, q_dim),
+                ];
+                for (name, w, rows, cols) in checks {
+                    if w.rows != rows || w.cols != cols {
+                        bail!(Format, "blk.{il}.{name}: shape {}x{}, expected {rows}x{cols}", w.rows, w.cols);
+                    }
                 }
             }
             if let Some(qn) = &lw.q_norm {
@@ -261,6 +346,31 @@ impl Model {
         }
         #[cfg(not(unix))]
         let _ = (il, release);
+    }
+
+    /// TokenWing-style selective MoE streaming: prefetch/release only non-routed weights
+    /// plus the predicted/selected expert indices instead of all `N` experts.
+    pub fn advise_moe_experts(&self, il: usize, experts: &[usize], release: bool) {
+        #[cfg(unix)]
+        if self.gguf.is_mapped() {
+            if let Some(l) = self.layers.get(il) {
+                let adv = if release { libc::MADV_DONTNEED } else { libc::MADV_WILLNEED };
+                for w in l.non_routed_weights() {
+                    w.advise(adv);
+                }
+                if let Ffn::Moe(m) = &l.ffn {
+                    for &ex in experts {
+                        if let Some(e) = m.experts.get(ex) {
+                            e.gate.advise(adv);
+                            e.up.advise(adv);
+                            e.down.advise(adv);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (il, experts, release);
     }
 
     /// Total bytes of weights (as stored).
@@ -316,5 +426,12 @@ pub trait Backend: Send {
     /// Backends that cannot provide them return `None` (adapters are then disabled).
     fn hidden(&self) -> Option<&[f32]> {
         None
+    }
+    /// Attach or clear an adapter (`adapter.gguf`) for LoRA inference.
+    fn set_lora(&mut self, lora: Option<Arc<crate::lora::LoraAdapter>>) -> Result<()> {
+        if lora.is_some() {
+            bail!(Unsupported, "LoRA adapters are only supported on the CPU backend");
+        }
+        Ok(())
     }
 }

@@ -16,11 +16,14 @@
 use crate::engine::load_model_from;
 use crate::error::{bail, Result};
 use crate::gguf::{writer::GgufWriter, GgufFile, Value};
+use crate::lora::{LoraAdapter, LoraBundle, LoraPair};
 use crate::model::cpu::CpuBackend;
-use crate::model::{Activation, Backend, Ffn};
+use crate::model::{Activation, Backend, Ffn, Model};
 use crate::ops::{gelu_tanh, silu};
 use crate::quant::{dequantize_row, quantize, GgmlType};
+use crate::tensor::Weight;
 use crate::threadpool::{PoolConfig, ThreadPool};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 fn file_type(t: GgmlType) -> u32 {
@@ -415,6 +418,504 @@ pub fn moefy(gguf: Arc<GgufFile>, opts: &MoefyOptions) -> Result<(Vec<u8>, Vec<L
     Ok((w.to_bytes(), reports))
 }
 
+/// One LoRA adapter expert (and optional domain calibration tokens) for [`moefy_lora`].
+#[derive(Clone)]
+pub struct MoefyLoraSpec {
+    pub name: String,
+    pub adapter: Arc<LoraAdapter>,
+    pub calib: Option<Vec<u32>>,
+}
+
+#[derive(Clone, Default)]
+pub struct MoefyLoraOptions {
+    pub specs: Vec<MoefyLoraSpec>,
+    /// Target experts per layer when converting a single LoRA (`None` -> `specs.len()` for multi-LoRA, `8` for single-LoRA).
+    pub n_expert: Option<usize>,
+    pub n_used: usize,
+    pub calib: Option<Vec<u32>>,
+    pub threads: usize,
+    pub kmeans_iters: usize,
+}
+
+/// Load one or more LoRA specs from file paths (`adapter.gguf`) or `router.json` LoRA-MoE bundle directories.
+pub fn load_lora_specs(paths: &[PathBuf], n_layer: usize) -> Result<Vec<MoefyLoraSpec>> {
+    let mut specs = Vec::new();
+    for p in paths {
+        if p.is_dir() && p.join("router.json").exists() {
+            let bundle = LoraBundle::load(p, n_layer)?;
+            for (name, adapter) in bundle.adapters {
+                specs.push(MoefyLoraSpec { name, adapter, calib: None });
+            }
+        } else {
+            let name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("expert")
+                .to_string();
+            specs.push(MoefyLoraSpec {
+                name,
+                adapter: Arc::new(LoraAdapter::load(p, n_layer)?),
+                calib: None,
+            });
+        }
+    }
+    Ok(specs)
+}
+
+fn weight_plus_lora(base: &Weight, pair: Option<&LoraPair>, scale: f32) -> Result<Vec<f32>> {
+    let mut out = base.to_f32();
+    if let Some(p) = pair {
+        if p.b.rows != base.rows || p.a.cols != base.cols {
+            bail!(
+                Format,
+                "LoRA delta {}x{} does not match base matrix {}x{}",
+                p.b.rows,
+                p.a.cols,
+                base.rows,
+                base.cols
+            );
+        }
+        let d = p.matmul_delta(scale);
+        out.iter_mut().zip(&d).for_each(|(w, dv)| *w += dv);
+    }
+    Ok(out)
+}
+
+fn average_lora_delta<'a, F>(specs: &'a [MoefyLoraSpec], il: usize, pick: F) -> Option<Vec<f32>>
+where
+    F: Fn(&'a crate::lora::LayerLora) -> Option<&'a LoraPair>,
+{
+    let mut acc: Option<Vec<f32>> = None;
+    let mut count = 0usize;
+    for sp in specs {
+        if let Some(ll) = sp.adapter.layers.get(il) {
+            if let Some(pair) = pick(ll) {
+                let d = pair.matmul_delta(sp.adapter.scale);
+                match &mut acc {
+                    Some(v) if v.len() == d.len() => v.iter_mut().zip(&d).for_each(|(a, b)| *a += b),
+                    None => acc = Some(d),
+                    _ => continue,
+                }
+                count += 1;
+            }
+        }
+    }
+    if count > 1 {
+        if let Some(v) = &mut acc {
+            let inv = 1.0 / count as f32;
+            v.iter_mut().for_each(|x| *x *= inv);
+        }
+    }
+    acc
+}
+
+fn encode_like(ty: GgmlType, cols: usize, x: &[f32]) -> (GgmlType, Vec<u8>) {
+    let out_ty = match ty {
+        t @ (GgmlType::Q4_0 | GgmlType::Q8_0) if cols % 32 == 0 => t,
+        GgmlType::F32 => GgmlType::F32,
+        _ if cols % 32 == 0 => GgmlType::Q8_0,
+        _ => GgmlType::F16,
+    };
+    (out_ty, encode(out_ty, x))
+}
+
+fn capture_ffn_xs(model: &Arc<Model>, toks: &[u32], threads: usize) -> Result<Vec<Vec<f32>>> {
+    let toks = &toks[..toks.len().min(model.cfg.ctx_train).min(1024)];
+    let pool = Arc::new(ThreadPool::new(PoolConfig {
+        n_threads: threads.max(1),
+        cores: vec![],
+        spin: std::time::Duration::from_micros(50),
+    }));
+    let mut be = CpuBackend::new(model.clone(), pool, toks.len().max(1), 64);
+    be.capture_ffn_inputs();
+    let mut logits = vec![0.0; model.cfg.n_vocab];
+    for (i, ch) in toks.chunks(64).enumerate() {
+        be.forward(ch, i * 64, false, &mut logits)?;
+    }
+    Ok(be.take_ffn_inputs())
+}
+
+/// Merge a single LoRA adapter into a dense GGUF image in memory.
+fn merge_single_lora_dense(gguf: &GgufFile, lora: &LoraAdapter) -> Result<Vec<u8>> {
+    let mut w = GgufWriter::new();
+    copy_metadata(gguf, &mut w, &[]);
+    for t in &gguf.tensors {
+        let handled = if let Some(rest) = t.name.strip_prefix("blk.") {
+            if let Some((il_s, suf)) = rest.split_once('.') {
+                if let Ok(il) = il_s.parse::<usize>() {
+                    if let Some(ll) = lora.layers.get(il) {
+                        let pair = match suf {
+                            "attn_q.weight" => ll.attn_q.as_ref(),
+                            "attn_k.weight" => ll.attn_k.as_ref(),
+                            "attn_v.weight" => ll.attn_v.as_ref(),
+                            "attn_output.weight" => ll.attn_output.as_ref(),
+                            "attn_qkv.weight" => ll.in_proj_qkv.as_ref(),
+                            "attn_gate.weight" => ll.in_proj_z.as_ref(),
+                            "ssm_out.weight" => ll.ssm_out.as_ref(),
+                            "ffn_gate.weight" => ll.ffn_gate.as_ref(),
+                            "ffn_up.weight" => ll.ffn_up.as_ref(),
+                            "ffn_down.weight" => ll.ffn_down.as_ref(),
+                            _ => None,
+                        };
+                        if let Some(p) = pair {
+                            let (_, mut vals) = tensor_f32(gguf, &t.name)?;
+                            let d = p.matmul_delta(lora.scale);
+                            if vals.len() != d.len() {
+                                bail!(Format, "{}: base len {} != LoRA delta {}", t.name, vals.len(), d.len());
+                            }
+                            vals.iter_mut().zip(&d).for_each(|(a, b)| *a += b);
+                            let (ty, enc) = encode_like(t.ty, t.row_len(), &vals);
+                            w.tensor(&t.name, &t.dims, ty, enc);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !handled {
+            w.tensor(&t.name, &t.dims, t.ty, gguf.tensor_data(t).to_vec());
+        }
+    }
+    Ok(w.to_bytes())
+}
+
+/// Natively convert or merge LoRA adapter(s) / LoRA-MoE bundles into an MoE GGUF:
+/// - Single LoRA on a dense model: merges LoRA weights into base before running structural `moefy`.
+/// - Multiple LoRA experts (`specs.len() >= 2`) on a dense model: builds a native `E`-expert MoE
+///   GGUF (`ffn_{gate,up,down}_exps.weight` + per-layer `ffn_gate_inp.weight`), fusing attention LoRAs.
+/// - Existing MoE model + LoRA(s): fuses per-expert (`ffn_*_exps.{e}`) / shared / attention LoRAs cleanly.
+pub fn moefy_lora(gguf: Arc<GgufFile>, opts: &MoefyLoraOptions) -> Result<(Vec<u8>, Vec<LayerReport>)> {
+    if opts.specs.is_empty() {
+        return moefy(
+            gguf,
+            &MoefyOptions {
+                n_expert: opts.n_expert.unwrap_or(8),
+                n_used: opts.n_used.max(1),
+                calib: opts.calib.clone(),
+                threads: opts.threads,
+                kmeans_iters: opts.kmeans_iters,
+            },
+        );
+    }
+    let (model, _) = load_model_from(gguf.clone())?;
+    let c = &model.cfg;
+    let is_dense = model.layers.iter().all(|l| matches!(l.ffn, Ffn::Dense(_)));
+
+    // Single LoRA on a dense model -> merge cleanly first, then run structural moefy.
+    if is_dense && opts.specs.len() == 1 {
+        let merged = merge_single_lora_dense(&gguf, &opts.specs[0].adapter)?;
+        let merged_gguf = Arc::new(GgufFile::from_bytes(merged)?);
+        let n_expert = opts.n_expert.unwrap_or(8);
+        return moefy(
+            merged_gguf,
+            &MoefyOptions {
+                n_expert,
+                n_used: opts.n_used.clamp(1, n_expert),
+                calib: opts.calib.clone().or_else(|| opts.specs[0].calib.clone()),
+                threads: opts.threads,
+                kmeans_iters: opts.kmeans_iters,
+            },
+        );
+    }
+
+    // Existing MoE model + LoRA(s) -> fuse expert/shared/attention LoRAs directly into MoE GGUF.
+    if !is_dense {
+        let lora = &opts.specs[0].adapter;
+        let mut w = GgufWriter::new();
+        copy_metadata(&gguf, &mut w, &[]);
+        let handled_names = |n: &str| {
+            n.starts_with("blk.")
+                && (n.ends_with(".ffn_gate_exps.weight")
+                    || n.ends_with(".ffn_up_exps.weight")
+                    || n.ends_with(".ffn_down_exps.weight")
+                    || n.ends_with(".ffn_gate_shexp.weight")
+                    || n.ends_with(".ffn_up_shexp.weight")
+                    || n.ends_with(".ffn_down_shexp.weight")
+                    || n.ends_with(".attn_q.weight")
+                    || n.ends_with(".attn_k.weight")
+                    || n.ends_with(".attn_v.weight")
+                    || n.ends_with(".attn_output.weight")
+                    || n.ends_with(".attn_qkv.weight")
+                    || n.ends_with(".attn_gate.weight")
+                    || n.ends_with(".ssm_out.weight"))
+        };
+        for t in &gguf.tensors {
+            if !handled_names(&t.name) {
+                w.tensor(&t.name, &t.dims, t.ty, gguf.tensor_data(t).to_vec());
+            }
+        }
+        let mut reports = Vec::with_capacity(model.layers.len());
+        for (il, lw) in model.layers.iter().enumerate() {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            let ll = lora.layers.get(il);
+            if lw.delta.is_some() {
+                if let Some(dl) = &lw.delta {
+                    for (name, mat, lp) in [
+                        ("attn_qkv.weight", &dl.in_proj_qkv, ll.and_then(|x| x.in_proj_qkv.as_ref())),
+                        ("attn_gate.weight", &dl.in_proj_z, ll.and_then(|x| x.in_proj_z.as_ref())),
+                        ("ssm_out.weight", &dl.out_proj, ll.and_then(|x| x.ssm_out.as_ref())),
+                    ] {
+                        let vals = weight_plus_lora(mat, lp, lora.scale)?;
+                        let (ty, enc) = encode_like(mat.ty, mat.cols, &vals);
+                        w.tensor(&p(name), &[mat.cols as u64, mat.rows as u64], ty, enc);
+                    }
+                }
+            } else {
+                for (name, mat, lp) in [
+                    ("attn_q.weight", &lw.wq, ll.and_then(|x| x.attn_q.as_ref())),
+                    ("attn_k.weight", &lw.wk, ll.and_then(|x| x.attn_k.as_ref())),
+                    ("attn_v.weight", &lw.wv, ll.and_then(|x| x.attn_v.as_ref())),
+                    ("attn_output.weight", &lw.wo, ll.and_then(|x| x.attn_output.as_ref())),
+                ] {
+                    let vals = weight_plus_lora(mat, lp, lora.scale)?;
+                    let (ty, enc) = encode_like(mat.ty, mat.cols, &vals);
+                    w.tensor(&p(name), &[mat.cols as u64, mat.rows as u64], ty, enc);
+                }
+            }
+            if let Ffn::Moe(m) = &lw.ffn {
+                let ne = m.experts.len();
+                let fx = m.experts[0].gate.rows;
+                let e = c.n_embd;
+                let mut ge = Vec::with_capacity(ne * fx * e);
+                let mut ue = Vec::with_capacity(ne * fx * e);
+                let mut de = Vec::with_capacity(ne * e * fx);
+                for (ex, exp) in m.experts.iter().enumerate() {
+                    let el = ll.and_then(|x| x.experts.get(ex));
+                    ge.extend(weight_plus_lora(&exp.gate, el.and_then(|x| x.gate.as_ref()).or_else(|| ll.and_then(|x| x.ffn_gate.as_ref())), lora.scale)?);
+                    ue.extend(weight_plus_lora(&exp.up, el.and_then(|x| x.up.as_ref()).or_else(|| ll.and_then(|x| x.ffn_up.as_ref())), lora.scale)?);
+                    de.extend(weight_plus_lora(&exp.down, el.and_then(|x| x.down.as_ref()).or_else(|| ll.and_then(|x| x.ffn_down.as_ref())), lora.scale)?);
+                }
+                let (gty, genc) = encode_like(m.experts[0].gate.ty, e, &ge);
+                let (dty, denc) = encode_like(m.experts[0].down.ty, fx, &de);
+                w.tensor(&p("ffn_gate_exps.weight"), &[e as u64, fx as u64, ne as u64], gty, genc);
+                w.tensor(&p("ffn_up_exps.weight"), &[e as u64, fx as u64, ne as u64], gty, encode(gty, &ue));
+                w.tensor(&p("ffn_down_exps.weight"), &[fx as u64, e as u64, ne as u64], dty, denc);
+                if let Some(sh) = &m.shared {
+                    let sg = weight_plus_lora(&sh.gate, ll.and_then(|x| x.ffn_gate_shexp.as_ref()), lora.scale)?;
+                    let su = weight_plus_lora(&sh.up, ll.and_then(|x| x.ffn_up_shexp.as_ref()), lora.scale)?;
+                    let sd = weight_plus_lora(&sh.down, ll.and_then(|x| x.ffn_down_shexp.as_ref()), lora.scale)?;
+                    let (sty, senc) = encode_like(sh.gate.ty, e, &sg);
+                    let (sdty, sdenc) = encode_like(sh.down.ty, fx, &sd);
+                    w.tensor(&p("ffn_gate_shexp.weight"), &[e as u64, fx as u64], sty, senc);
+                    w.tensor(&p("ffn_up_shexp.weight"), &[e as u64, fx as u64], sty, encode(sty, &su));
+                    w.tensor(&p("ffn_down_shexp.weight"), &[fx as u64, e as u64], sdty, sdenc);
+                }
+                reports.push(LayerReport { layer: il, expert_size: fx, routed_mass: None });
+            }
+        }
+        return Ok((w.to_bytes(), reports));
+    }
+
+    // Multi-LoRA (`specs.len() >= 2`) on a dense model -> build native E-expert MoE GGUF!
+    let ne = opts.specs.len();
+    let k = opts.n_used.clamp(1, ne);
+    let e = c.n_embd;
+    let ff = c.n_ff;
+
+    // Collect domain-labeled calibration FFN inputs if per-expert calibration tokens are provided.
+    let mut domain_xs: Option<Vec<(Vec<Vec<f32>>, usize, usize)>> = None;
+    let total_dom_toks: usize = opts.specs.iter().filter_map(|s| s.calib.as_ref().map(|t| t.len())).sum();
+    if total_dom_toks >= ne * 2 {
+        let mut per_exp = Vec::new();
+        for (ei, sp) in opts.specs.iter().enumerate() {
+            if let Some(toks) = &sp.calib {
+                if !toks.is_empty() {
+                    let xs = capture_ffn_xs(&model, toks, opts.threads)?;
+                    let n = xs[0].len() / e;
+                    per_exp.push((xs, n, ei));
+                }
+            }
+        }
+        if per_exp.len() >= 2 {
+            domain_xs = Some(per_exp);
+        }
+    }
+
+    let mut w = GgufWriter::new();
+    let arch = gguf.get_str("general.architecture").unwrap_or("llama").to_string();
+    let key = |s: &str| format!("{arch}.{s}");
+    let (k_count, k_used, k_ff) = (key("expert_count"), key("expert_used_count"), key("expert_feed_forward_length"));
+    copy_metadata(&gguf, &mut w, &[&k_count, &k_used, &k_ff, "rie.expert_gating"]);
+    w.kv(&k_count, Value::U32(ne as u32));
+    w.kv(&k_used, Value::U32(k as u32));
+    w.kv(&k_ff, Value::U32(ff as u32));
+    if k == 1 {
+        w.kv("rie.expert_gating", Value::String("unit".into()));
+    }
+
+    let skip_tensor = |n: &str| {
+        n.starts_with("blk.")
+            && (n.ends_with(".ffn_gate.weight")
+                || n.ends_with(".ffn_up.weight")
+                || n.ends_with(".ffn_down.weight")
+                || n.ends_with(".attn_q.weight")
+                || n.ends_with(".attn_k.weight")
+                || n.ends_with(".attn_v.weight")
+                || n.ends_with(".attn_output.weight")
+                || n.ends_with(".attn_qkv.weight")
+                || n.ends_with(".attn_gate.weight")
+                || n.ends_with(".ssm_out.weight"))
+    };
+    for t in &gguf.tensors {
+        if !skip_tensor(&t.name) {
+            w.tensor(&t.name, &t.dims, t.ty, gguf.tensor_data(t).to_vec());
+        }
+    }
+
+    let mut reports = Vec::with_capacity(model.layers.len());
+    for (il, lw) in model.layers.iter().enumerate() {
+        let p = |s: &str| format!("blk.{il}.{s}");
+        // Fuse shared/averaged attention LoRA deltas.
+        if lw.delta.is_some() {
+            if let Some(dl) = &lw.delta {
+                let pairs = [
+                    ("attn_qkv.weight", &dl.in_proj_qkv, average_lora_delta(&opts.specs, il, |ll| ll.in_proj_qkv.as_ref())),
+                    ("attn_gate.weight", &dl.in_proj_z, average_lora_delta(&opts.specs, il, |ll| ll.in_proj_z.as_ref())),
+                    ("ssm_out.weight", &dl.out_proj, average_lora_delta(&opts.specs, il, |ll| ll.ssm_out.as_ref())),
+                ];
+                for (name, mat, avg) in pairs {
+                    let mut vals = mat.to_f32();
+                    if let Some(d) = avg {
+                        vals.iter_mut().zip(&d).for_each(|(a, b)| *a += b);
+                    }
+                    let (ty, enc) = encode_like(mat.ty, mat.cols, &vals);
+                    w.tensor(&p(name), &[mat.cols as u64, mat.rows as u64], ty, enc);
+                }
+            }
+        } else {
+            let pairs = [
+                ("attn_q.weight", &lw.wq, average_lora_delta(&opts.specs, il, |ll| ll.attn_q.as_ref())),
+                ("attn_k.weight", &lw.wk, average_lora_delta(&opts.specs, il, |ll| ll.attn_k.as_ref())),
+                ("attn_v.weight", &lw.wv, average_lora_delta(&opts.specs, il, |ll| ll.attn_v.as_ref())),
+                ("attn_output.weight", &lw.wo, average_lora_delta(&opts.specs, il, |ll| ll.attn_output.as_ref())),
+            ];
+            for (name, mat, avg) in pairs {
+                let mut vals = mat.to_f32();
+                if let Some(d) = avg {
+                    vals.iter_mut().zip(&d).for_each(|(a, b)| *a += b);
+                }
+                let (ty, enc) = encode_like(mat.ty, mat.cols, &vals);
+                w.tensor(&p(name), &[mat.cols as u64, mat.rows as u64], ty, enc);
+            }
+        }
+
+        let Ffn::Dense(d) = &lw.ffn else { unreachable!() };
+        let (base_g, base_u, base_dn) = (d.gate.to_f32(), d.up.to_f32(), d.down.to_f32());
+        let mut ge = Vec::with_capacity(ne * ff * e);
+        let mut ue = Vec::with_capacity(ne * ff * e);
+        let mut de = Vec::with_capacity(ne * e * ff);
+        let mut delta_dirs = vec![0.0f32; ne * e];
+        for (ei, sp) in opts.specs.iter().enumerate() {
+            let ll = sp.adapter.layers.get(il);
+            let mut g_e = base_g.clone();
+            let mut u_e = base_u.clone();
+            let mut dn_e = base_dn.clone();
+            if let Some(pair) = ll.and_then(|x| x.ffn_gate.as_ref()) {
+                let dl = pair.matmul_delta(sp.adapter.scale);
+                g_e.iter_mut().zip(&dl).for_each(|(a, b)| *a += b);
+                for row in dl.chunks_exact(e) {
+                    let row_norm: f32 = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+                    delta_dirs[ei * e..(ei + 1) * e].iter_mut().zip(row).for_each(|(acc, &v)| *acc += v * row_norm);
+                }
+            }
+            if let Some(pair) = ll.and_then(|x| x.ffn_up.as_ref()) {
+                let dl = pair.matmul_delta(sp.adapter.scale);
+                u_e.iter_mut().zip(&dl).for_each(|(a, b)| *a += b);
+                for row in dl.chunks_exact(e) {
+                    let row_norm: f32 = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+                    delta_dirs[ei * e..(ei + 1) * e].iter_mut().zip(row).for_each(|(acc, &v)| *acc += v * row_norm);
+                }
+            }
+            if let Some(pair) = ll.and_then(|x| x.ffn_down.as_ref()) {
+                let dl = pair.matmul_delta(sp.adapter.scale);
+                dn_e.iter_mut().zip(&dl).for_each(|(a, b)| *a += b);
+            }
+            ge.extend_from_slice(&g_e);
+            ue.extend_from_slice(&u_e);
+            de.extend_from_slice(&dn_e);
+        }
+
+        // Fit per-layer router weights: ridge regression over domain calibration tokens if available, else weight-delta alignment.
+        let mut router = vec![0.0f32; ne * e];
+        let mut routed_mass = None;
+        if let Some(doms) = &domain_xs {
+            let mut xs_all = Vec::new();
+            let mut targets = Vec::new();
+            for (xs_layers, n, ei) in doms {
+                xs_all.extend_from_slice(&xs_layers[il][..n * e]);
+                targets.extend(std::iter::repeat_n(*ei, *n));
+            }
+            let n = targets.len();
+            let mut s = vec![0.0f64; n * ne];
+            for (t, &ei) in targets.iter().enumerate() {
+                s[t * ne + ei] = 1.0;
+            }
+            let mut kmat = vec![0.0f64; n * n];
+            for a in 0..n {
+                for b in 0..=a {
+                    let v = dot(&xs_all[a * e..(a + 1) * e], &xs_all[b * e..(b + 1) * e]) as f64;
+                    kmat[a * n + b] = v;
+                    kmat[b * n + a] = v;
+                }
+            }
+            let tr: f64 = (0..n).map(|i| kmat[i * n + i]).sum::<f64>() / n as f64;
+            for i in 0..n {
+                kmat[i * n + i] += 1e-2 * tr.max(1e-9);
+            }
+            let alpha = solve_spd(kmat, n, &s, ne);
+            for ei in 0..ne {
+                for t in 0..n {
+                    let a = alpha[t * ne + ei] as f32;
+                    if a != 0.0 {
+                        router[ei * e..(ei + 1) * e].iter_mut().zip(&xs_all[t * e..(t + 1) * e]).for_each(|(r, xv)| *r += a * xv);
+                    }
+                }
+            }
+            let mut hits = 0usize;
+            for (t, &target) in targets.iter().enumerate() {
+                let xt = &xs_all[t * e..(t + 1) * e];
+                let mut sc: Vec<(f32, usize)> = (0..ne).map(|ei| (dot(&router[ei * e..(ei + 1) * e], xt), ei)).collect();
+                sc.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                if sc[..k].iter().any(|&(_, ei)| ei == target) {
+                    hits += 1;
+                }
+            }
+            routed_mass = Some(hits as f32 / n as f32);
+        } else {
+            for ei in 0..ne {
+                let r = &mut router[ei * e..(ei + 1) * e];
+                r.copy_from_slice(&delta_dirs[ei * e..(ei + 1) * e]);
+                if r.iter().all(|&v| v == 0.0) {
+                    // Fallback expert with no FFN delta aligns gently to the mean base gate direction.
+                    for row in base_g.chunks_exact(e) {
+                        r.iter_mut().zip(row).for_each(|(a, b)| *a += b);
+                    }
+                }
+                normalize(r);
+            }
+        }
+
+        let (gty, genc) = encode_like(d.gate.ty, e, &ge);
+        let (dty, denc) = encode_like(d.down.ty, ff, &de);
+        w.tensor(&p("ffn_gate_inp.weight"), &[e as u64, ne as u64], GgmlType::F32, quantize::f32(&router));
+        w.tensor(&p("ffn_gate_exps.weight"), &[e as u64, ff as u64, ne as u64], gty, genc);
+        w.tensor(&p("ffn_up_exps.weight"), &[e as u64, ff as u64, ne as u64], gty, encode(gty, &ue));
+        w.tensor(&p("ffn_down_exps.weight"), &[ff as u64, e as u64, ne as u64], dty, denc);
+        reports.push(LayerReport { layer: il, expert_size: ff, routed_mass });
+    }
+    Ok((w.to_bytes(), reports))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +984,85 @@ mod tests {
                 assert!(rep.iter().all(|r| r.routed_mass.unwrap() > 0.5));
             }
         }
+    }
+
+    #[test]
+    fn moefy_lora_merges_single_and_combines_multi_lora_into_native_moe() {
+        let mut spec = SyntheticSpec::tiny("llama", GgmlType::F32);
+        spec.ctx = 128;
+        let src = Arc::new(GgufFile::from_bytes(spec.build()).unwrap());
+        let (e, ff, qd, r) = (spec.n_embd, spec.n_ff, spec.n_head * spec.head_dim, 2usize);
+        let mk_lora = |val: f32| {
+            let mut aw = GgufWriter::new();
+            aw.kv("adapter.lora.alpha", Value::F32(2.0));
+            let f = |n: usize, x: f32| (0..n).flat_map(|i| (x * ((i % 7) as f32 - 3.0) * 0.05).to_le_bytes()).collect::<Vec<u8>>();
+            for il in 0..spec.n_layer {
+                aw.tensor(&format!("blk.{il}.attn_q.weight.lora_a"), &[e as u64, r as u64], GgmlType::F32, f(r * e, val));
+                aw.tensor(&format!("blk.{il}.attn_q.weight.lora_b"), &[r as u64, qd as u64], GgmlType::F32, f(qd * r, val));
+                aw.tensor(&format!("blk.{il}.ffn_gate.weight.lora_a"), &[e as u64, r as u64], GgmlType::F32, f(r * e, val));
+                aw.tensor(&format!("blk.{il}.ffn_gate.weight.lora_b"), &[r as u64, ff as u64], GgmlType::F32, f(ff * r, val));
+                aw.tensor(&format!("blk.{il}.ffn_down.weight.lora_a"), &[ff as u64, r as u64], GgmlType::F32, f(r * ff, val));
+                aw.tensor(&format!("blk.{il}.ffn_down.weight.lora_b"), &[r as u64, e as u64], GgmlType::F32, f(e * r, val));
+            }
+            let p = std::env::temp_dir().join(format!("rie-moefy-lora-{}-{val}.gguf", std::process::id()));
+            std::fs::write(&p, aw.to_bytes()).unwrap();
+            let ad = Arc::new(LoraAdapter::load(&p, spec.n_layer).unwrap());
+            let _ = std::fs::remove_file(&p);
+            ad
+        };
+
+        let a1 = mk_lora(1.0);
+        let a2 = mk_lora(-1.5);
+        // 1. Single LoRA + structural moefy with k=E reproduces dense+LoRA logits
+        let toks = [1u32, 7, 3, 9, 2];
+        let (dense_m, _) = load_model_from(src.clone()).unwrap();
+        let pool = Arc::new(ThreadPool::new(PoolConfig { n_threads: 2, cores: vec![], spin: std::time::Duration::from_micros(20) }));
+        let mut ref_be = CpuBackend::new(dense_m.clone(), pool, 64, 16);
+        ref_be.set_lora(Some(a1.clone()));
+        let mut dense_lora_logits = vec![0.0; spec.n_vocab];
+        ref_be.forward(&toks, 0, false, &mut dense_lora_logits).unwrap();
+
+        let (img1, _) = moefy_lora(
+            src.clone(),
+            &MoefyLoraOptions {
+                specs: vec![MoefyLoraSpec { name: "a1".into(), adapter: a1.clone(), calib: None }],
+                n_expert: Some(4),
+                n_used: 4,
+                calib: None,
+                threads: 2,
+                kmeans_iters: 4,
+            },
+        )
+        .unwrap();
+        let g1 = Arc::new(GgufFile::from_bytes(img1).unwrap());
+        assert!(crate::model::is_moe(&load_model_from(g1.clone()).unwrap().0));
+        assert!(rel(&logits(g1, &toks), &dense_lora_logits) < 1e-4);
+
+        // 2. Multi-LoRA -> native 2-expert MoE GGUF with domain-calibrated routing
+        let c1: Vec<u32> = vec![1, 2, 3, 4, 5, 6];
+        let c2: Vec<u32> = vec![10, 11, 12, 13, 14, 15];
+        let (img2, rep2) = moefy_lora(
+            src,
+            &MoefyLoraOptions {
+                specs: vec![
+                    MoefyLoraSpec { name: "e1".into(), adapter: a1, calib: Some(c1) },
+                    MoefyLoraSpec { name: "e2".into(), adapter: a2, calib: Some(c2) },
+                ],
+                n_expert: None,
+                n_used: 1,
+                calib: None,
+                threads: 2,
+                kmeans_iters: 4,
+            },
+        )
+        .unwrap();
+        let g2 = Arc::new(GgufFile::from_bytes(img2).unwrap());
+        let (m2, _) = load_model_from(g2.clone()).unwrap();
+        assert_eq!(m2.cfg.n_expert, 2);
+        assert_eq!(m2.cfg.n_expert_used, 1);
+        assert_eq!(m2.cfg.n_ff_exp, ff);
+        assert!(rep2.iter().all(|r| r.routed_mass.unwrap() >= 0.5));
+        let out = logits(g2, &toks);
+        assert!(out.iter().all(|v| v.is_finite()));
     }
 }
