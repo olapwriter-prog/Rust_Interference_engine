@@ -231,10 +231,7 @@ impl State {
 
     fn layer_traces_json(layers: &[rie_core::lora::LayerLoraTrace]) -> Value {
         Value::Array(
-            layers
-                .iter()
-                .map(|l| json!({"layer": l.layer, "projections": l.projections, "active_experts": l.active_experts}))
-                .collect(),
+            layers.iter().map(|l| json!({"layer": l.layer, "projections": l.projections, "active_experts": l.active_experts})).collect(),
         )
     }
 
@@ -246,11 +243,8 @@ impl State {
     fn engagement_json(&self) -> Value {
         let t = self.engine.engagement_trace();
         let range = Self::layer_range_label(&t.adapted_layers);
-        let candidates: Vec<Value> = t
-            .candidate_scores
-            .iter()
-            .map(|c| json!({"group": c.group, "expert": c.expert, "similarity": c.similarity}))
-            .collect();
+        let candidates: Vec<Value> =
+            t.candidate_scores.iter().map(|c| json!({"group": c.group, "expert": c.expert, "similarity": c.similarity})).collect();
         json!({
             "mode": t.mode,
             "selected_expert": t.selected_expert,

@@ -521,7 +521,8 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 (img, rep, final_experts)
             } else {
-                let opts = rie_core::convert::MoefyOptions { n_expert: experts, n_used: used, calib: calib_toks, threads, ..Default::default() };
+                let opts =
+                    rie_core::convert::MoefyOptions { n_expert: experts, n_used: used, calib: calib_toks, threads, ..Default::default() };
                 let (img, rep) = rie_core::convert::moefy(g, &opts)?;
                 (img, rep, experts)
             };

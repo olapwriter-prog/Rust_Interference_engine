@@ -127,6 +127,13 @@ bindings/ios      Swift package (RieEngine) over the C API
 scripts/          build-android.sh, build-ios.sh
 ```
 
+## Google Colab
+
+[`notebooks/rie_colab.ipynb`](notebooks/rie_colab.ipynb) builds the engine on a Colab
+runtime, downloads a real GGUF model from Hugging Face, runs the compatibility check
+([`scripts/colab_check.sh`](scripts/colab_check.sh): build, tests, speed, generation,
+Telugu, server, optional GPU) and shows a PASS/FAIL report. See [docs/colab.md](docs/colab.md).
+
 ## Building
 
 ```bash

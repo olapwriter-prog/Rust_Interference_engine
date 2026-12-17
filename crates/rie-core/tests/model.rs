@@ -760,9 +760,24 @@ fn qwen35_and_qwen35moe_forward_and_lora() {
             w.tensor(&p("ffn_norm.weight"), &[e as u64], GgmlType::F32, norm(&mut rng, e));
             if moe {
                 w.tensor(&p("ffn_gate_inp.weight"), &[e as u64, n_exp as u64], GgmlType::F32, fbytes(&rng.vec(n_exp * e, 0.3)));
-                w.tensor(&p("ffn_gate_exps.weight"), &[e as u64, fx as u64, n_exp as u64], GgmlType::F32, fbytes(&rng.vec(n_exp * fx * e, 0.1)));
-                w.tensor(&p("ffn_up_exps.weight"), &[e as u64, fx as u64, n_exp as u64], GgmlType::F32, fbytes(&rng.vec(n_exp * fx * e, 0.1)));
-                w.tensor(&p("ffn_down_exps.weight"), &[fx as u64, e as u64, n_exp as u64], GgmlType::F32, fbytes(&rng.vec(n_exp * e * fx, 0.1)));
+                w.tensor(
+                    &p("ffn_gate_exps.weight"),
+                    &[e as u64, fx as u64, n_exp as u64],
+                    GgmlType::F32,
+                    fbytes(&rng.vec(n_exp * fx * e, 0.1)),
+                );
+                w.tensor(
+                    &p("ffn_up_exps.weight"),
+                    &[e as u64, fx as u64, n_exp as u64],
+                    GgmlType::F32,
+                    fbytes(&rng.vec(n_exp * fx * e, 0.1)),
+                );
+                w.tensor(
+                    &p("ffn_down_exps.weight"),
+                    &[fx as u64, e as u64, n_exp as u64],
+                    GgmlType::F32,
+                    fbytes(&rng.vec(n_exp * e * fx, 0.1)),
+                );
             } else {
                 w.tensor(&p("ffn_gate.weight"), &[e as u64, ff as u64], GgmlType::F32, fbytes(&rng.vec(ff * e, 0.1)));
                 w.tensor(&p("ffn_up.weight"), &[e as u64, ff as u64], GgmlType::F32, fbytes(&rng.vec(ff * e, 0.1)));
@@ -896,12 +911,9 @@ fn lora_bundle_routes_and_moefy_lora_fuses_existing_moe_experts() {
     let mut l_unmerged = vec![0.0; spec.n_vocab];
     unmerged.forward(&[1, 3, 5, 7], 0, false, &mut l_unmerged).unwrap();
 
-    let specs = load_lora_specs(&[apath.clone()], nl).unwrap();
-    let (fused_bytes, _) = moefy_lora(
-        base_gguf,
-        &MoefyLoraOptions { specs, n_expert: None, n_used: 2, calib: None, threads: 2, kmeans_iters: 4 },
-    )
-    .unwrap();
+    let specs = load_lora_specs(std::slice::from_ref(&apath), nl).unwrap();
+    let (fused_bytes, _) =
+        moefy_lora(base_gguf, &MoefyLoraOptions { specs, n_expert: None, n_used: 2, calib: None, threads: 2, kmeans_iters: 4 }).unwrap();
     let (fused_m, _) = load_model_from(Arc::new(GgufFile::from_bytes(fused_bytes).unwrap())).unwrap();
     let mut fused_be = CpuBackend::new(fused_m, pool.clone(), 32, 8);
     let mut l_fused = vec![0.0; spec.n_vocab];
@@ -938,7 +950,11 @@ fn lora_bundle_routes_and_moefy_lora_fuses_existing_moe_experts() {
     std::fs::write(dir.join("router.json"), rjson).unwrap();
 
     let sel = LoraSelection::load(&dir, nl).unwrap();
-    let mut eng = Engine::with_backend(base_m, base_tok, Box::new(CpuBackend::new(load_model_from(Arc::new(GgufFile::from_bytes(spec.build()).unwrap())).unwrap().0, pool, 32, 8)));
+    let mut eng = Engine::with_backend(
+        base_m,
+        base_tok,
+        Box::new(CpuBackend::new(load_model_from(Arc::new(GgufFile::from_bytes(spec.build()).unwrap())).unwrap().0, pool, 32, 8)),
+    );
     eng.set_lora_selection(Some(sel)).unwrap();
     eng.eval_tokens(&p0).unwrap();
     assert_eq!(eng.active_lora_expert(), Some("g0"));

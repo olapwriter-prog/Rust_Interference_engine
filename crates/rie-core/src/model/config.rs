@@ -47,7 +47,21 @@ impl Arch {
         })
     }
     pub fn supported() -> &'static [&'static str] {
-        &["llama", "mistral", "qwen2", "qwen3", "phi3", "gemma", "gemma2", "gemma3", "granite", "qwen3moe", "qwen2moe", "qwen35", "qwen35moe"]
+        &[
+            "llama",
+            "mistral",
+            "qwen2",
+            "qwen3",
+            "phi3",
+            "gemma",
+            "gemma2",
+            "gemma3",
+            "granite",
+            "qwen3moe",
+            "qwen2moe",
+            "qwen35",
+            "qwen35moe",
+        ]
     }
 }
 
@@ -222,11 +236,7 @@ impl ModelConfig {
                     lin[i] = (i + 1) % interval.max(1) != 0;
                 }
             }
-            (
-                Some(DeltaConfig { conv_kernel, n_k_heads, n_v_heads, k_head_dim, v_head_dim }),
-                lin,
-                true,
-            )
+            (Some(DeltaConfig { conv_kernel, n_k_heads, n_v_heads, k_head_dim, v_head_dim }), lin, true)
         } else {
             (None, vec![false; n_layer], false)
         };

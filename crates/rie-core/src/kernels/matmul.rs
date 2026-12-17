@@ -66,7 +66,22 @@ fn try_blas_f32_matmul(acts: &QuantActs, jobs: &mut [MatmulJob<'_>]) -> bool {
         if j.w.ty == GgmlType::F32 {
             let w_ptr = j.w.data().as_ptr() as *const f32;
             unsafe {
-                cblas_sgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_TRANS, n_tok as i32, rows as i32, k as i32, 1.0, x_ptr, k as i32, w_ptr, k as i32, 0.0, j.out.as_mut_ptr(), j.ld as i32);
+                cblas_sgemm(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_TRANS,
+                    n_tok as i32,
+                    rows as i32,
+                    k as i32,
+                    1.0,
+                    x_ptr,
+                    k as i32,
+                    w_ptr,
+                    k as i32,
+                    0.0,
+                    j.out.as_mut_ptr(),
+                    j.ld as i32,
+                );
             }
             continue;
         }

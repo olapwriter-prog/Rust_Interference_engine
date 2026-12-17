@@ -6,3 +6,4 @@
 /bindings/android/app/build
 /bindings/android/.gradle
 /bindings/ios/build
+colab_report.json

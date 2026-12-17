@@ -325,7 +325,19 @@ impl CpuBackend {
             if let Some(dl) = &lw.delta {
                 let dc = c.delta.as_ref().expect("delta config");
                 let ds = self.delta_cache[il].as_mut().expect("delta state");
-                delta_forward(pool, &mut self.acts, dl, dc, ds, &self.xn[..n * e], n, c.rms_eps, &mut self.o[..n * e], lora_ref, layer_lora);
+                delta_forward(
+                    pool,
+                    &mut self.acts,
+                    dl,
+                    dc,
+                    ds,
+                    &self.xn[..n * e],
+                    n,
+                    c.rms_eps,
+                    &mut self.o[..n * e],
+                    lora_ref,
+                    layer_lora,
+                );
             } else {
                 let q_proj_rows = if c.attn_output_gate { 2 * qd } else { qd };
                 self.acts.prepare(pool, &self.xn, n, e, &formats_for(&[&lw.wq, &lw.wk, &lw.wv]));

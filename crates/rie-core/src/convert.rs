@@ -26,6 +26,10 @@ use crate::threadpool::{PoolConfig, ThreadPool};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Calibration activations of one expert's domain: per-layer FFN inputs
+/// (`[layer][token * n_embd]`), the number of tokens, and the expert index.
+type DomainActs = (Vec<Vec<f32>>, usize, usize);
+
 fn file_type(t: GgmlType) -> u32 {
     match t {
         GgmlType::F32 => 0,
@@ -447,16 +451,8 @@ pub fn load_lora_specs(paths: &[PathBuf], n_layer: usize) -> Result<Vec<MoefyLor
                 specs.push(MoefyLoraSpec { name, adapter, calib: None });
             }
         } else {
-            let name = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("expert")
-                .to_string();
-            specs.push(MoefyLoraSpec {
-                name,
-                adapter: Arc::new(LoraAdapter::load(p, n_layer)?),
-                calib: None,
-            });
+            let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("expert").to_string();
+            specs.push(MoefyLoraSpec { name, adapter: Arc::new(LoraAdapter::load(p, n_layer)?), calib: None });
         }
     }
     Ok(specs)
@@ -466,14 +462,7 @@ fn weight_plus_lora(base: &Weight, pair: Option<&LoraPair>, scale: f32) -> Resul
     let mut out = base.to_f32();
     if let Some(p) = pair {
         if p.b.rows != base.rows || p.a.cols != base.cols {
-            bail!(
-                Format,
-                "LoRA delta {}x{} does not match base matrix {}x{}",
-                p.b.rows,
-                p.a.cols,
-                base.rows,
-                base.cols
-            );
+            bail!(Format, "LoRA delta {}x{} does not match base matrix {}x{}", p.b.rows, p.a.cols, base.rows, base.cols);
         }
         let d = p.matmul_delta(scale);
         out.iter_mut().zip(&d).for_each(|(w, dv)| *w += dv);
@@ -521,11 +510,8 @@ fn encode_like(ty: GgmlType, cols: usize, x: &[f32]) -> (GgmlType, Vec<u8>) {
 
 fn capture_ffn_xs(model: &Arc<Model>, toks: &[u32], threads: usize) -> Result<Vec<Vec<f32>>> {
     let toks = &toks[..toks.len().min(model.cfg.ctx_train).min(1024)];
-    let pool = Arc::new(ThreadPool::new(PoolConfig {
-        n_threads: threads.max(1),
-        cores: vec![],
-        spin: std::time::Duration::from_micros(50),
-    }));
+    let pool =
+        Arc::new(ThreadPool::new(PoolConfig { n_threads: threads.max(1), cores: vec![], spin: std::time::Duration::from_micros(50) }));
     let mut be = CpuBackend::new(model.clone(), pool, toks.len().max(1), 64);
     be.capture_ffn_inputs();
     let mut logits = vec![0.0; model.cfg.n_vocab];
@@ -691,9 +677,21 @@ pub fn moefy_lora(gguf: Arc<GgufFile>, opts: &MoefyLoraOptions) -> Result<(Vec<u
                 let mut de = Vec::with_capacity(ne * e * fx);
                 for (ex, exp) in m.experts.iter().enumerate() {
                     let el = ll.and_then(|x| x.experts.get(ex));
-                    ge.extend(weight_plus_lora(&exp.gate, el.and_then(|x| x.gate.as_ref()).or_else(|| ll.and_then(|x| x.ffn_gate.as_ref())), lora.scale)?);
-                    ue.extend(weight_plus_lora(&exp.up, el.and_then(|x| x.up.as_ref()).or_else(|| ll.and_then(|x| x.ffn_up.as_ref())), lora.scale)?);
-                    de.extend(weight_plus_lora(&exp.down, el.and_then(|x| x.down.as_ref()).or_else(|| ll.and_then(|x| x.ffn_down.as_ref())), lora.scale)?);
+                    ge.extend(weight_plus_lora(
+                        &exp.gate,
+                        el.and_then(|x| x.gate.as_ref()).or_else(|| ll.and_then(|x| x.ffn_gate.as_ref())),
+                        lora.scale,
+                    )?);
+                    ue.extend(weight_plus_lora(
+                        &exp.up,
+                        el.and_then(|x| x.up.as_ref()).or_else(|| ll.and_then(|x| x.ffn_up.as_ref())),
+                        lora.scale,
+                    )?);
+                    de.extend(weight_plus_lora(
+                        &exp.down,
+                        el.and_then(|x| x.down.as_ref()).or_else(|| ll.and_then(|x| x.ffn_down.as_ref())),
+                        lora.scale,
+                    )?);
                 }
                 let (gty, genc) = encode_like(m.experts[0].gate.ty, e, &ge);
                 let (dty, denc) = encode_like(m.experts[0].down.ty, fx, &de);
@@ -723,7 +721,7 @@ pub fn moefy_lora(gguf: Arc<GgufFile>, opts: &MoefyLoraOptions) -> Result<(Vec<u
     let ff = c.n_ff;
 
     // Collect domain-labeled calibration FFN inputs if per-expert calibration tokens are provided.
-    let mut domain_xs: Option<Vec<(Vec<Vec<f32>>, usize, usize)>> = None;
+    let mut domain_xs: Option<Vec<DomainActs>> = None;
     let total_dom_toks: usize = opts.specs.iter().filter_map(|s| s.calib.as_ref().map(|t| t.len())).sum();
     if total_dom_toks >= ne * 2 {
         let mut per_exp = Vec::new();

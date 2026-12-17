@@ -98,7 +98,9 @@ impl CpuTopology {
     /// Default thread count: the performance cores, capped at 8 — beyond that LPDDR5X
     /// bandwidth is saturated during token generation and extra threads only add heat.
     pub fn recommended_threads(&self) -> usize {
-        self.performance_cores().len().clamp(1, 8)
+        // never more than the CPUs the process may actually use (affinity and container
+        // CPU quotas, as reported by `available_parallelism`)
+        self.performance_cores().len().min(self.n_logical).clamp(1, 8)
     }
 
     /// Whether explicit core pinning is possible on this OS.
@@ -237,9 +239,26 @@ mod linux {
         Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
     }
 
+    /// CPUs in this process's affinity mask.
+    fn allowed_cpus() -> Option<Vec<usize>> {
+        // SAFETY: cpu_set_t is plain data; sched_getaffinity fills it for this process.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+                return None;
+            }
+            Some((0..libc::CPU_SETSIZE as usize).filter(|&i| libc::CPU_ISSET(i, &set)).collect())
+        }
+    }
+
     pub fn detect(n_logical: usize) -> Option<CpuTopology> {
         let possible = fs::read_to_string("/sys/devices/system/cpu/possible").ok()?;
-        let ids = parse_range(&possible);
+        let mut ids = parse_range(&possible);
+        // only the CPUs this process may run on (taskset, cpusets, container limits):
+        // otherwise threads would be pinned to, and counted for, CPUs it cannot use
+        if let Some(allowed) = allowed_cpus() {
+            ids.retain(|i| allowed.contains(i));
+        }
         if ids.is_empty() {
             return None;
         }

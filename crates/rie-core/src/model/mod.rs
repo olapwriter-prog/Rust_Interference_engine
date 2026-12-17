@@ -203,17 +203,7 @@ impl Model {
                     empty_w(),
                     empty_w(),
                     empty_w(),
-                    Some(DeltaLayerWeights {
-                        in_proj_qkv,
-                        in_proj_z,
-                        in_proj_b,
-                        in_proj_a,
-                        conv_w,
-                        dt_bias,
-                        a_log,
-                        norm_w,
-                        out_proj,
-                    }),
+                    Some(DeltaLayerWeights { in_proj_qkv, in_proj_z, in_proj_b, in_proj_a, conv_w, dt_bias, a_log, norm_w, out_proj }),
                 )
             } else {
                 let (wq, wk, wv) = if let Some(qkv) = opt(&p("attn_qkv.weight"))? {
