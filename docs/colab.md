@@ -41,26 +41,39 @@ failure. The summary is written to `colab_report.json`.
 ## Results on a Colab-like machine
 
 Measured in a cloud VM shaped like a free Colab runtime: Intel Xeon @ 2.30 GHz with AVX2,
-limited to 2 threads, clean build, synthetic Qwen2.5-0.5B-shaped model (random weights,
-real shapes and Q4_0 format). Colab itself and real-model numbers are not measured here.
-Run the notebook for those.
+limited to 2 CPUs. The model is the notebook's default, **Qwen2.5-0.5B-Instruct Q4_0**,
+downloaded from Hugging Face the way the notebook does it. Colab itself was not run from
+here, because that needs a Google sign-in in a browser.
 
 | Check | Result |
 |---|---|
-| clean release build | 53 s on 2 threads |
+| clean release build | 53 s on 2 threads (29 s with a warm cache) |
 | unit tests | 42 passed |
-| CPU detection | AVX2 kernels, 2 threads (after the fix below) |
-| speed, f16 KV | prompt 114.8 tok/s, generation 16.3 tok/s |
-| speed, TurboQuant-4 KV | prompt 97.8 tok/s, generation 15.2 tok/s (it pays off at long contexts, not at 256 tokens) |
-| generation, server, Telugu speech text, `/v1/ask` Telugu page | pass |
+| CPU detection | AVX2 kernels, 2 threads |
+| speed, f16 KV (256-token prompt) | prompt 112.7 tok/s, generation 15.6 tok/s |
+| speed, turbo4 KV (256-token prompt) | prompt 110.1 tok/s, generation 16.6 tok/s |
+| generation | "The capital of India is located in the state of ____. A. Ma…" |
+| Telugu cost | 10.70 tokens/word vs 1.23 for English (Qwen2 tokenizer); round-trip exact |
+| server: chat, Telugu speech text, `/v1/ask` Telugu page | pass |
 | **result** | **compatible** |
+
+**Correctness against llama.cpp** (llama-cpp-python 0.3.38, same model, identical token
+ids, 13,293 tokens): perplexity **23.6541 vs 23.6544**. Greedy outputs match token for
+token until a near-tie: at the divergence points the top two candidates differed by
+0.07–0.10 logits.
 
 The numbers depend on the Colab CPU you are given.
 
-**Fixed while testing:** the engine counted every CPU in the machine, not only the CPUs
-the process may use. Under a CPU limit (taskset, Docker `--cpus`, cpusets) it then ran
-4 threads on 2 CPUs: generation fell from 15.2 to 6.6 tok/s. It now reads the process's
-CPU affinity and caps the default thread count at `available_parallelism`.
+**Fixed while testing:**
+
+* The engine counted every CPU in the machine, not only the CPUs the process may use.
+  Under a CPU limit (taskset, Docker `--cpus`, cpusets) it then ran 4 threads on 2 CPUs,
+  and generation fell from 15.2 to 6.6 tok/s. It now reads the process's CPU affinity and
+  caps the default thread count at `available_parallelism`.
+* The TurboQuant KV cache broke real models (perplexity 23.7 → 577 on Qwen2.5-0.5B),
+  although it passed every random-weight test. `turbo4` now keeps keys 8-bit and centres
+  the 4-bit values: +3.6% perplexity, 2.5× smaller than f16, and 14% faster at a 3k
+  context. See [turboquant.md](turboquant.md).
 
 ## Known limits on Colab
 

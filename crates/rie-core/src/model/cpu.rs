@@ -20,10 +20,15 @@ pub enum KvType {
     /// ggml Q8_0 blocks (1.06 bytes / value): ~47% less memory, slightly lower precision.
     /// Attention scores then use the int8 dot-product kernels.
     Q8_0,
-    /// TurboQuant 4-bit (random rotation + Lloyd–Max codes, one f16 scale per rotation
-    /// block): ≈4.1 bits / value for head size 128 — 3.9× smaller than f16, 2× smaller
-    /// than Q8_0. Attention runs in the rotated domain without dequantizing the cache.
+    /// Keys in Q8_0, values in TurboQuant 4-bit (random rotation + Lloyd–Max codes,
+    /// centered): ≈6.3 bits / value, 2.5× smaller than f16. Keys stay 8-bit because they
+    /// carry RoPE-rotated outlier channels (e.g. Qwen2's key bias) that 4-bit codes cannot
+    /// hold; values quantize well. Perplexity on Qwen2.5-0.5B: see docs/turboquant.md.
     Turbo4,
+    /// Experimental: keys and values both TurboQuant 4-bit (≈4.1 bits / value, 3.9×
+    /// smaller than f16). Loses quality on models with key outliers (Qwen2.5-0.5B
+    /// perplexity 23.7 → 46.7 even with centering); measure before use.
+    Turbo4Kv,
 }
 
 impl KvType {
@@ -32,6 +37,7 @@ impl KvType {
             "f16" => Some(KvType::F16),
             "q8" | "q8_0" => Some(KvType::Q8_0),
             "turbo4" | "tq4" | "turbo" => Some(KvType::Turbo4),
+            "turbo4-kv" | "turbo4kv" | "tq4-kv" => Some(KvType::Turbo4Kv),
             _ => None,
         }
     }
@@ -49,6 +55,14 @@ struct LayerCache {
     ty: KvType,
     /// rotation of the TurboQuant cache
     rot: Option<crate::turbo::Rotation>,
+    /// TurboQuant centering: per KV head, a fixed mean key (`[0..n_kv*hd]`) and mean
+    /// value (`[n_kv*hd..]`) subtracted before quantizing. Models like Qwen2 add a large
+    /// constant bias to every key; without centering it dominates each vector's scale and
+    /// the 4-bit noise swamps the part that differs between tokens (perplexity 23.7 → 577
+    /// on Qwen2.5-0.5B). Exact: q·μ is added back to every score, and since attention
+    /// weights sum to one, μ_v is added back to every output.
+    mu: Vec<f32>,
+    mu_set: bool,
 }
 
 /// Recurrent state for Qwen3.5 Gated DeltaNet layers.
@@ -118,7 +132,7 @@ impl CpuBackend {
         let kv = match kv {
             KvType::Q8_0 if c.head_dim % QK != 0 => KvType::F16,
             // the rotation needs power-of-two blocks of at least 16 values
-            KvType::Turbo4 if c.head_dim % QK != 0 || c.head_dim > 512 => KvType::F16,
+            KvType::Turbo4 | KvType::Turbo4Kv if c.head_dim % QK != 0 || c.head_dim > 512 => KvType::F16,
             k => k,
         };
         let cache = (0..c.n_layer)
@@ -135,16 +149,38 @@ impl CpuBackend {
                 match kv {
                     KvType::F16 => {
                         let n = rows * c.head_dim;
-                        LayerCache { k: vec![0; n], v: vec![0; n], kq: Vec::new(), vq: Vec::new(), slots, ty: kv, rot: None }
+                        LayerCache {
+                            k: vec![0; n],
+                            v: vec![0; n],
+                            kq: Vec::new(),
+                            vq: Vec::new(),
+                            slots,
+                            ty: kv,
+                            rot: None,
+                            mu: Vec::new(),
+                            mu_set: false,
+                        }
                     }
                     KvType::Q8_0 => {
                         let n = rows * GgmlType::Q8_0.row_bytes(c.head_dim);
-                        LayerCache { k: Vec::new(), v: Vec::new(), kq: vec![0; n], vq: vec![0; n], slots, ty: kv, rot: None }
+                        LayerCache {
+                            k: Vec::new(),
+                            v: Vec::new(),
+                            kq: vec![0; n],
+                            vq: vec![0; n],
+                            slots,
+                            ty: kv,
+                            rot: None,
+                            mu: Vec::new(),
+                            mu_set: false,
+                        }
                     }
-                    KvType::Turbo4 => {
-                        let n = rows * crate::turbo::row_bytes_4(c.head_dim);
+                    KvType::Turbo4 | KvType::Turbo4Kv => {
+                        let nv = rows * crate::turbo::row_bytes_4(c.head_dim);
+                        let nk = if kv == KvType::Turbo4 { rows * GgmlType::Q8_0.row_bytes(c.head_dim) } else { nv };
                         let rot = if linear { None } else { Some(crate::turbo::Rotation::new(c.head_dim, crate::turbo::KV_SEED)) };
-                        LayerCache { k: Vec::new(), v: Vec::new(), kq: vec![0; n], vq: vec![0; n], slots, ty: kv, rot }
+                        let mu = vec![0.0; 2 * c.n_head_kv * c.head_dim];
+                        LayerCache { k: Vec::new(), v: Vec::new(), kq: vec![0; nk], vq: vec![0; nv], slots, ty: kv, rot, mu, mu_set: false }
                     }
                 }
             })
@@ -401,7 +437,25 @@ impl CpuBackend {
                 }
                 // Append K/V to the cache.
                 let lc = &mut self.cache[il];
-                let mut scratch = vec![0.0f32; if lc.ty == KvType::Turbo4 { hd } else { 0 }];
+                let turbo = matches!(lc.ty, KvType::Turbo4 | KvType::Turbo4Kv);
+                let mut scratch = vec![0.0f32; if turbo { hd } else { 0 }];
+                let mut centered = scratch.clone();
+                if turbo && !lc.mu_set {
+                    // fix the centering vectors once, from the first batch this cache sees
+                    let nkv = c.n_head_kv;
+                    for h in 0..nkv {
+                        for d in 0..hd {
+                            let (mut sk, mut sv) = (0.0f32, 0.0f32);
+                            for t in 0..n {
+                                sk += self.k[t * kvd + h * hd + d];
+                                sv += self.v[t * kvd + h * hd + d];
+                            }
+                            lc.mu[h * hd + d] = sk / n as f32;
+                            lc.mu[(nkv + h) * hd + d] = sv / n as f32;
+                        }
+                    }
+                    lc.mu_set = true;
+                }
                 for t in 0..n {
                     let slot = (pos0 + t) % lc.slots;
                     for h in 0..c.n_head_kv {
@@ -419,11 +473,23 @@ impl CpuBackend {
                                 store_q8_0(ks, &mut lc.kq[row * rb..(row + 1) * rb]);
                                 store_q8_0(vs, &mut lc.vq[row * rb..(row + 1) * rb]);
                             }
-                            KvType::Turbo4 => {
+                            KvType::Turbo4 | KvType::Turbo4Kv => {
                                 let rb = crate::turbo::row_bytes_4(hd);
                                 let rot = lc.rot.as_ref().expect("turbo rotation");
-                                crate::turbo::quantize_4(rot, ks, &mut scratch, &mut lc.kq[row * rb..(row + 1) * rb]);
-                                crate::turbo::quantize_4(rot, vs, &mut scratch, &mut lc.vq[row * rb..(row + 1) * rb]);
+                                let nkv = c.n_head_kv;
+                                if lc.ty == KvType::Turbo4 {
+                                    let rbk = GgmlType::Q8_0.row_bytes(hd);
+                                    store_q8_0(ks, &mut lc.kq[row * rbk..(row + 1) * rbk]);
+                                } else {
+                                    for ((o, x), m) in centered.iter_mut().zip(ks).zip(&lc.mu[h * hd..(h + 1) * hd]) {
+                                        *o = x - m;
+                                    }
+                                    crate::turbo::quantize_4(rot, &centered, &mut scratch, &mut lc.kq[row * rb..(row + 1) * rb]);
+                                }
+                                for ((o, x), m) in centered.iter_mut().zip(vs).zip(&lc.mu[(nkv + h) * hd..(nkv + h + 1) * hd]) {
+                                    *o = x - m;
+                                }
+                                crate::turbo::quantize_4(rot, &centered, &mut scratch, &mut lc.vq[row * rb..(row + 1) * rb]);
                             }
                         }
                     }
@@ -895,13 +961,15 @@ fn attention(
         let len = p + 1 - start;
         let qh = &q[t * qd + h * hd..t * qd + (h + 1) * hd];
         let sc = unsafe { std::slice::from_raw_parts_mut(sc_p.get().add(tid * n_ctx), len) };
-        let rb = match cache.ty {
-            KvType::Turbo4 => crate::turbo::row_bytes_4(hd),
-            _ => GgmlType::Q8_0.row_bytes(hd),
+        // row bytes of keys and of values (they differ for Turbo4: Q8_0 keys)
+        let (rbk, rb) = match cache.ty {
+            KvType::Turbo4Kv => (crate::turbo::row_bytes_4(hd), crate::turbo::row_bytes_4(hd)),
+            KvType::Turbo4 => (GgmlType::Q8_0.row_bytes(hd), crate::turbo::row_bytes_4(hd)),
+            _ => (GgmlType::Q8_0.row_bytes(hd), GgmlType::Q8_0.row_bytes(hd)),
         };
-        // TurboQuant: work in the rotated domain (rotation is orthogonal, so q·k = Rq·Rk)
+        // TurboQuant keys: work in the rotated domain (rotation is orthogonal, so q·k = Rq·Rk)
         let mut qrot = [0.0f32; 512];
-        if let Some(rot) = &cache.rot {
+        if let (Some(rot), KvType::Turbo4Kv) = (&cache.rot, cache.ty) {
             qrot[..hd].copy_from_slice(qh);
             rot.apply(&mut qrot[..hd]);
         }
@@ -909,18 +977,22 @@ fn attention(
         let mut qq = [BlockQ8_0::default(); 16];
         let nqb = hd / QK;
         match cache.ty {
-            KvType::Q8_0 => quantize_row_q8_0(qh, &mut qq[..nqb]),
-            KvType::Turbo4 => quantize_row_q8_0(&qrot[..hd], &mut qq[..nqb]),
+            KvType::Q8_0 | KvType::Turbo4 => quantize_row_q8_0(qh, &mut qq[..nqb]),
+            KvType::Turbo4Kv => quantize_row_q8_0(&qrot[..hd], &mut qq[..nqb]),
             KvType::F16 => {}
         }
+        // TurboQuant keys are stored centered: add back q·μ_k (the same for every key)
+        let q_mu = if cache.ty == KvType::Turbo4Kv { crate::kernels::dot_f32(qh, &cache.mu[g * hd..(g + 1) * hd]) } else { 0.0 };
         let mut max = f32::NEG_INFINITY;
         for (i, s) in sc.iter_mut().enumerate() {
             let slot = (start + i) % slots;
             let row = g * slots + slot;
             let mut v = match cache.ty {
                 KvType::F16 => dot_f16_f32(&cache.k[row * hd..(row + 1) * hd], qh),
-                KvType::Q8_0 => vec_dot(GgmlType::Q8_0, &cache.kq[row * rb..(row + 1) * rb], ActRow::Q8_0(&qq[..nqb]), hd),
-                KvType::Turbo4 => crate::turbo::dot_rotated_4(&qq[..nqb], &cache.kq[row * rb..(row + 1) * rb]),
+                KvType::Q8_0 | KvType::Turbo4 => {
+                    vec_dot(GgmlType::Q8_0, &cache.kq[row * rbk..(row + 1) * rbk], ActRow::Q8_0(&qq[..nqb]), hd)
+                }
+                KvType::Turbo4Kv => q_mu + crate::turbo::dot_rotated_4(&qq[..nqb], &cache.kq[row * rbk..(row + 1) * rbk]),
             };
             if let Some(cap) = softcap {
                 v = cap * (v / cap).tanh();
@@ -941,11 +1013,14 @@ fn attention(
             match cache.ty {
                 KvType::F16 => axpy_f16(o, s * inv, &cache.v[row * hd..(row + 1) * hd]),
                 KvType::Q8_0 => axpy_q8_0(o, s * inv, &cache.vq[row * rb..(row + 1) * rb]),
-                KvType::Turbo4 => crate::turbo::axpy_rotated_4(o, s * inv, &cache.vq[row * rb..(row + 1) * rb]),
+                KvType::Turbo4 | KvType::Turbo4Kv => crate::turbo::axpy_rotated_4(o, s * inv, &cache.vq[row * rb..(row + 1) * rb]),
             }
         }
         if let Some(rot) = &cache.rot {
             rot.apply_inverse(o);
+            // values are stored centered; the attention weights sum to one
+            let mv = &cache.mu[(n_head_kv + g) * hd..(n_head_kv + g + 1) * hd];
+            o.iter_mut().zip(mv).for_each(|(a, m)| *a += m);
         }
     });
 }
@@ -999,8 +1074,11 @@ mod tests {
             kq: vec![0; n_kv * slots * rb],
             vq: vec![0; n_kv * slots * rb],
             slots,
-            ty: KvType::Turbo4,
+            ty: KvType::Turbo4Kv,
             rot: Some(rot.clone()),
+            // large centering vectors (a key bias like Qwen2's): must be exactly undone
+            mu: (0..2 * n_kv * hd).map(|_| 4.0 * rnd()).collect(),
+            mu_set: true,
         };
         let mut f = LayerCache {
             k: vec![0; n_kv * slots * hd],
@@ -1010,14 +1088,20 @@ mod tests {
             slots,
             ty: KvType::F16,
             rot: None,
+            mu: Vec::new(),
+            mu_set: false,
         };
         let (mut scratch, mut rec) = (vec![0.0; hd], vec![0.0; hd]);
         for row in 0..n_kv * slots {
-            for (dst_q, dst_f) in [(&mut tq.kq, &mut f.k), (&mut tq.vq, &mut f.v)] {
+            let head = row / slots;
+            for (which, (dst_q, dst_f)) in [(&mut tq.kq, &mut f.k), (&mut tq.vq, &mut f.v)].into_iter().enumerate() {
                 let x: Vec<f32> = (0..hd).map(|_| 3.0 * rnd()).collect();
                 let r = &mut dst_q[row * rb..(row + 1) * rb];
                 crate::turbo::quantize_4(&rot, &x, &mut scratch, r);
                 crate::turbo::dequantize_4(&rot, r, &mut rec);
+                // the f16 reference holds what the turbo cache represents: code + μ
+                let mu = &tq.mu[(which * n_kv + head) * hd..(which * n_kv + head + 1) * hd];
+                rec.iter_mut().zip(mu).for_each(|(a, m)| *a += m);
                 f32_to_f16_slice(&rec, &mut dst_f[row * hd..(row + 1) * hd]);
             }
         }
@@ -1027,10 +1111,13 @@ mod tests {
         let q: Vec<f32> = (0..n_tok * n_head * hd).map(|_| 0.2 * rnd()).collect();
         let (mut oa, mut ob) = (vec![0.0; q.len()], vec![0.0; q.len()]);
         let mut sc = vec![0.0; 2 * slots];
-        attention(&pool, n_head, n_kv, hd, n_tok, 20, 0, None, &q, &tq, &mut oa, &mut sc, slots);
-        attention(&pool, n_head, n_kv, hd, n_tok, 20, 0, None, &q, &f, &mut ob, &mut sc, slots);
-        for (a, b) in oa.iter().zip(&ob) {
-            assert!((a - b).abs() < 5e-3, "{a} vs {b}");
+        // without and with soft-capping (where adding q·μ back is what keeps it exact)
+        for softcap in [None, Some(5.0)] {
+            attention(&pool, n_head, n_kv, hd, n_tok, 20, 0, softcap, &q, &tq, &mut oa, &mut sc, slots);
+            attention(&pool, n_head, n_kv, hd, n_tok, 20, 0, softcap, &q, &f, &mut ob, &mut sc, slots);
+            for (a, b) in oa.iter().zip(&ob) {
+                assert!((a - b).abs() < 1e-2 * (1.0 + b.abs()), "softcap {softcap:?}: {a} vs {b}");
+            }
         }
     }
 }

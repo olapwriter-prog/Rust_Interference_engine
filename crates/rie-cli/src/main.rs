@@ -124,8 +124,9 @@ struct Common {
     /// Lock model weights in RAM.
     #[arg(long)]
     mlock: bool,
-    /// KV-cache format: f16, q8_0 (~47% less KV memory) or turbo4 (TurboQuant 4-bit,
-    /// ~74% less on CPU; the GPU backend falls back to q8_0).
+    /// KV-cache format: f16, q8_0 (~47% less KV memory), turbo4 (8-bit keys + TurboQuant
+    /// 4-bit values, ~61% less) or turbo4-kv (both 4-bit, ~74% less, experimental: loses
+    /// quality on some models). The GPU backend falls back to q8_0.
     #[arg(long, default_value = "f16")]
     kv: String,
     /// Stream layers from flash: run models larger than free RAM (slower, flash-bound).

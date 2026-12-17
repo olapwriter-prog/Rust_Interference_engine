@@ -104,6 +104,7 @@ pub(crate) fn load_engine(path: &str, cfg: &RieConfig) -> Result<RieEngine, Stri
         kv_type: match cfg.kv_q8 {
             0 => rie_core::KvType::F16,
             2 => rie_core::KvType::Turbo4,
+            3 => rie_core::KvType::Turbo4Kv,
             _ => rie_core::KvType::Q8_0,
         },
         ..Default::default()

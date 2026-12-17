@@ -21,7 +21,7 @@ rie device                                      # SoC clusters, SIMD features, G
 | Hundreds of small parallel regions per token | Custom fork/join pool: workers spin briefly between jobs (sub-µs hand-off) and then sleep on a condvar, so idle phones don't burn battery. Q/K/V and gate/up matmuls each run in a single parallel region. |
 | Prompt processing (prefill) is compute-bound | Batched forward pass: each weight block is unpacked once and reused for 4 tokens (dotprod/AVX2) or 2×2 tiles (i8mm). |
 | Limited RAM, apps get killed | Zero-copy **mmap** of the GGUF file (the OS can page weights in and out), optional `mlock`, **f16, 8-bit or 4-bit TurboQuant KV cache**, **ring-buffer KV for sliding-window layers** (Gemma 2/3 keep only `window + batch` positions there), and **layer streaming** (`--stream`) for models larger than free RAM. |
-| Long contexts eat RAM and bandwidth | **TurboQuant KV cache** (`--kv turbo4`, [details](docs/turboquant.md)): keys/values are rotated by a random Hadamard transform and stored as 4-bit Lloyd–Max codes. That is ≈4.1 bits per value, 3.9× smaller than f16. Attention runs in the rotated domain using int8 byte-shuffle kernels (NEON `tbl`, AVX2 `pshufb`), so the cache is never decompressed. |
+| Long contexts eat RAM and bandwidth | **TurboQuant KV cache** (`--kv turbo4`, [details](docs/turboquant.md)): values are rotated by a random Hadamard transform, centred and stored as 4-bit Lloyd–Max codes; keys stay 8-bit. The cache is 2.5× smaller than f16, perplexity +3.6% on Qwen2.5-0.5B, and 14% faster at a 3k context. Attention never decompresses the cache (int8 byte-shuffle kernels: NEON `tbl`, AVX2 `pshufb`). |
 | Big models | `rie quantize` (F32/F16 → 4-bit) and `rie moefy` (dense → mixture of experts with a calibrated router: only the top-k experts run per token). |
 | Chat apps re-send the whole conversation | **Prompt-prefix reuse**: only tokens after the longest prefix shared with the previous request are evaluated. |
 | GPUs vary widely (Adreno, Mali, Xclipse, PowerVR, Apple) | `rie-gpu` runs the **entire forward pass in portable WGSL** via wgpu (Vulkan on Android, Metal on iOS). No f16 or subgroup extensions needed; weights are uploaded once and only the logits come back to the CPU. |
@@ -210,7 +210,7 @@ engine.chat(&[Message::new(Role::User, "Hello")], &GenerateParams::default(), |t
 | `--ctx` | 4096 | KV memory = 2 × layers × kv_heads × head_dim × ctx × 2 bytes |
 | `--batch` | 64 | Prompt chunk size; larger is faster prefill but uses more scratch memory |
 | `--kv q8_0` | f16 | 8-bit KV cache: ~47% less KV memory (logits within ~2% of f16) |
-| `--kv turbo4` | f16 | TurboQuant 4-bit KV cache: ~74% less KV memory, same or better speed at long contexts (GPU backend: uses q8_0) |
+| `--kv turbo4` | f16 | 8-bit keys + TurboQuant 4-bit values: ~61% less KV memory, +3.6% perplexity, faster at long contexts (GPU backend: uses q8_0). `turbo4-kv` (both 4-bit, 74% less) is experimental: measure your model first |
 | `--stream` | off | Stream layers from flash: run models bigger than free RAM (speed then bound by flash reads) |
 | `--no-pin` | pinning on | Disable if the OS restricts affinity |
 | `RIE_DISABLE=i8mm,dotprod,neon,avx2,simd` | — | Force slower kernels (A/B testing, debugging) |

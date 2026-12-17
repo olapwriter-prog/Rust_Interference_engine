@@ -17,45 +17,71 @@ It is implemented natively in `rie-core/src/turbo.rs`. The [`turbovec`](https://
 crate implements the same idea for vector search, but it needs Rust 1.89 and pulls in
 rayon/statrs/rand. It also is a search index, not an attention kernel.
 
-### 4-bit KV cache (`--kv turbo4`)
+### TurboQuant KV cache (`--kv turbo4`)
 
-| | f16 | Q8_0 | TurboQuant-4 |
-|---|---|---|---|
-| bytes per 128-value head vector | 256 | 136 | **66** |
-| bits per value | 16 | 8.5 | **4.125** |
+Two modes:
 
-The attention math is unchanged because the rotation is orthogonal:
+| Mode | Keys | Values | Bytes per 128-value head (K+V) | vs f16 |
+|---|---|---|---|---|
+| f16 | f16 | f16 | 512 | 100% |
+| `q8_0` | Q8_0 | Q8_0 | 272 | 53% |
+| **`turbo4`** (recommended) | Q8_0 | TurboQuant-4, centred | **202** | **39%** |
+| `turbo4-kv` (experimental) | TurboQuant-4, centred | TurboQuant-4, centred | 132 | 26% |
 
-* **scores:** `q·k = (Rq)·(Rk)`. The query is rotated once per head and int8-quantized,
-  and keys are scored straight from their 4-bit codes. The codes become int8 codebook
-  values with one byte shuffle (`tbl` on NEON, `pshufb` on AVX2) followed by an int8 dot
-  product.
+**Why keys stay 8-bit.** Many models put large outliers into keys. Qwen2, for example,
+adds a big bias to every key. RoPE then rotates that bias by a different angle at every
+position, so it is not constant across the cache. With one 4-bit scale per vector the
+outlier sets the scale, and the 4-bit noise swamps the part that differs between tokens.
+Values do not carry RoPE and quantize well.
+
+**Centring.** Each layer and KV head subtracts a fixed mean vector μ, taken from the first
+batch stored, before quantizing. It is added back exactly. For keys, q·μ is added to every
+score; it is the same for all keys of a query, so softmax would ignore it anyway, but adding
+it keeps soft-capped models exact. For values, μ is added once per output, because
+attention weights sum to one. Tested for exactness with large μ, with and without
+soft-capping.
+
+**The attention math stays exact in the rotated domain**, because the rotation is
+orthogonal:
+
+* **scores** (`turbo4-kv`): `q·k = (Rq)·(Rk)`. The query is rotated once per head and
+  int8-quantized, and keys are scored straight from their 4-bit codes: a byte shuffle
+  (`tbl` on NEON, `pshufb` on AVX2) turns codes into int8 codebook values, followed by an
+  int8 dot product.
 * **values:** `Σ pᵢ vᵢ = Rᵀ Σ pᵢ (R vᵢ)`. The weighted sum is accumulated in the rotated
   domain, then rotated back once per head.
 
-The cache is never decompressed. Checks (`cargo test`):
+#### Quality on a real model
 
-* Rotated-domain attention equals ordinary attention over the reconstructed keys and values.
-* The codebook satisfies the Lloyd–Max conditions.
-* The SIMD and scalar paths agree on x86 and on ARM (QEMU).
+Qwen2.5-0.5B-Instruct Q4_0, 13,293-token public-domain story, 512-token windows scoring
+the second half (llama.cpp's method), identical token ids in both engines:
 
-Measured on a 4-core x86 cloud VM (AVX2), synthetic Qwen3-0.6B-shaped model, Q4_0 weights,
-3,000-token prompt:
-
-| KV cache | prompt tok/s | generation tok/s (at ~3k context) | KV memory |
+| KV cache | RIE perplexity | vs f16 | llama.cpp |
 |---|---|---|---|
-| f16 | 43.8 | 12.8 | 100% |
-| TurboQuant-4 | 43.3 | **14.2** | **26%** |
+| f16 | 23.654 | — | 23.654 |
+| q8_0 | 24.056 | +1.7% | 23.926 (+1.15%) |
+| **turbo4** | **24.510** | **+3.6%** | — |
+| turbo4-kv | 46.68 | +97% | — |
+| turbo4 as first shipped (both 4-bit, no centring) | 576.6 | broken | — |
 
-Generation is faster at long contexts because attention reads 3.9× fewer KV bytes per
-token. Expect the gain to grow with context length and on phones, where memory bandwidth
-is scarcer. These numbers are not yet measured on phones.
+Random-weight tests could not see this: the first version passed them. The opt-in test
+`kv_formats_keep_real_model_perplexity` (`RIE_TEST_MODEL=model.gguf cargo test --release
+-p rie-core --test model kv_formats`) now guards it with a real model. Use `turbo4-kv`
+only after measuring your model with `rie perplexity --kv turbo4-kv`.
 
-Accuracy: 4-bit KV adds noise. On random-weight test models, logits differ from the f16
-cache by up to ~25% (max-relative), against ~2% for Q8_0. Random weights are the worst case,
-and the published TurboQuant results report negligible quality loss at 3.5–4 bits on real
-models. Still, validate on your model before relying on it, for example with
-`rie perplexity --kv turbo4`.
+#### Speed
+
+Same model, 3,000-token prompt then 64 generated tokens, 4 threads, x86 cloud VM (AVX2):
+
+| KV cache | prompt tok/s | generation tok/s |
+|---|---|---|
+| f16 | 108.7 | 21.1 |
+| q8_0 | 83.6 | 18.6 |
+| **turbo4** | **124.3** | **24.1** |
+| turbo4-kv | 122.0 | 23.9 |
+
+`turbo4` is both smaller and faster than f16 at long contexts, because attention reads fewer
+bytes per token. Q8_0 is slower here because its value path has no SIMD kernel yet.
 
 ### Compressed memory index
 

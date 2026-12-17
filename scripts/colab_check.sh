@@ -110,7 +110,7 @@ fi
 
 # ---------------------------------------------------------------- speed
 section "Speed (rie bench)"
-for kv in f16 turbo4; do
+for kv in f16 turbo4; do  # turbo4 = 8-bit keys + 4-bit values
   if "$RIE" bench -m "$MODEL" -p 256 -n 64 -t "$THREADS" --kv "$kv" >"$WORK/bench-$kv.log" 2>&1; then
     PP=$(grep -E '\| pp[0-9]+ ' "$WORK/bench-$kv.log" | tail -1 | awk -F'|' '{gsub(/ /,"",$5); print $5}')
     TG=$(grep -E '\| tg[0-9]+ ' "$WORK/bench-$kv.log" | tail -1 | awk -F'|' '{gsub(/ /,"",$5); print $5}')

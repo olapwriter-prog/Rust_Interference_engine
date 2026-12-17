@@ -462,9 +462,12 @@ fn turbo4_kv_cache_tracks_f16_kv_cache() {
         let pool = Arc::new(ThreadPool::new(PoolConfig { n_threads: 3, cores: vec![], spin: Duration::from_micros(50) }));
         let mut a = CpuBackend::with_kv_type(model.clone(), pool.clone(), 64, 4, KvType::F16);
         let mut b = CpuBackend::with_kv_type(model.clone(), pool.clone(), 64, 4, KvType::Turbo4);
-        let mut c = CpuBackend::with_kv_type(model.clone(), pool, 64, 4, KvType::Q8_0);
+        let mut c = CpuBackend::with_kv_type(model.clone(), pool.clone(), 64, 4, KvType::Q8_0);
         assert_eq!(b.kv_type(), KvType::Turbo4, "{arch}: head_dim {}", model.cfg.head_dim);
-        assert!(b.kv_bytes() * 100 < a.kv_bytes() * 36, "Turbo4 KV should be ≤ ~1/3 of F16");
+        // Turbo4: Q8_0 keys + 4-bit values; Turbo4Kv: both 4-bit
+        assert!(b.kv_bytes() * 100 < a.kv_bytes() * 45, "Turbo4 KV should be < 45% of F16");
+        let full = CpuBackend::with_kv_type(model.clone(), pool, 64, 4, KvType::Turbo4Kv);
+        assert!(full.kv_bytes() * 100 < a.kv_bytes() * 36, "Turbo4Kv KV should be ≤ ~1/3 of F16");
         let nv = spec.n_vocab;
         let tokens: Vec<u32> = (0..20u32).map(|i| (i * 29 + 3) % nv as u32).collect();
         let (mut la, mut lb, mut lc) = (vec![0.0; nv], vec![0.0; nv], vec![0.0; nv]);
@@ -961,4 +964,31 @@ fn lora_bundle_routes_and_moefy_lora_fuses_existing_moe_experts() {
     eng.eval_tokens(&p1).unwrap();
     assert_eq!(eng.active_lora_expert(), Some("g1"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Real-model quality guard for the KV cache formats (random-weight tests cannot see
+/// quality loss: the first TurboQuant KV cache passed them and broke Qwen2.5-0.5B,
+/// perplexity 23.7 → 577). Set `RIE_TEST_MODEL` to a GGUF (e.g. Qwen2.5-0.5B-Instruct
+/// Q4_0) to run it; `RIE_TEST_TEXT` optionally names the text file.
+#[test]
+fn kv_formats_keep_real_model_perplexity() {
+    use rie_core::engine::{Engine, EngineConfig};
+    use rie_core::KvType;
+    let Ok(path) = std::env::var("RIE_TEST_MODEL") else {
+        return eprintln!("RIE_TEST_MODEL not set: skipping");
+    };
+    let text = match std::env::var("RIE_TEST_TEXT") {
+        Ok(p) => std::fs::read_to_string(p).unwrap(),
+        Err(_) => include_str!("../../../examples/text/english.txt").repeat(40),
+    };
+    let ppl = |kv: KvType| {
+        let mut e = Engine::load(&path, EngineConfig { n_ctx: 512, kv_type: kv, pin_threads: false, ..Default::default() }).unwrap();
+        e.perplexity(&text, 4).unwrap()
+    };
+    let base = ppl(KvType::F16);
+    for (kv, max_rise) in [(KvType::Q8_0, 0.03), (KvType::Turbo4, 0.06)] {
+        let p = ppl(kv);
+        eprintln!("{kv:?}: perplexity {p:.3} vs f16 {base:.3} ({:+.2}%)", 100.0 * (p / base - 1.0));
+        assert!(p < base * (1.0 + max_rise), "{kv:?} perplexity {p} vs f16 {base}");
+    }
 }

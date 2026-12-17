@@ -9,10 +9,11 @@
 //! maths, so data can be quantized online, one vector at a time.
 //!
 //! Two uses in the engine:
-//! * [`KvType::Turbo4`](crate::KvType): a 4-bit KV cache (≈4.1 bits/value for head
-//!   size 128, 3.9× smaller than f16). Attention runs in the rotated domain — the query
-//!   is rotated once, scores are dot products against codebook values, and the weighted
-//!   sum of values is rotated back once per head — so the cache is never dequantized.
+//! * [`KvType::Turbo4`](crate::KvType): values as 4-bit codes (keys stay 8-bit: they
+//!   carry RoPE-rotated outliers that 4-bit codes cannot hold); `Turbo4Kv` makes keys
+//!   4-bit too (experimental). Vectors are centred by a fixed per-head mean first.
+//!   Attention runs in the rotated domain: the weighted sum of values is rotated back
+//!   once per head, so the cache is never dequantized.
 //! * [`TurboIndex`]: a compressed vector index (2 or 4 bits per dimension) with
 //!   lookup-table scoring, used by the on-device memory ([`crate::memory`]). The same
 //!   design as the `turbovec` crate, without its dependencies.

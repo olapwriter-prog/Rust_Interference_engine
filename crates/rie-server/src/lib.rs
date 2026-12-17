@@ -1541,7 +1541,7 @@ pub fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
             }
             "--kv" => {
                 let v = val(&mut i)?;
-                c.kv = KvType::parse(&v).ok_or_else(|| format!("unknown --kv {v} (f16, q8_0, turbo4)"))?;
+                c.kv = KvType::parse(&v).ok_or_else(|| format!("unknown --kv {v} (f16, q8_0, turbo4, turbo4-kv)"))?;
             }
             "--stream" => c.stream = true,
             "--memory" => c.memory = Some(PathBuf::from(val(&mut i)?)),
@@ -1634,8 +1634,8 @@ usage: rie-server -m MODEL.gguf [options]
       --host H            bind address (default 127.0.0.1)
       --port P            port (default 8080)
   -a, --alias NAME        model name reported to clients
-  -ctk/-ctv q8_0          8-bit KV cache (q4_0 / turbo4: TurboQuant 4-bit KV, 3.9x smaller than f16)
-      --kv f16|q8_0|turbo4  KV cache format
+  -ctk/-ctv q8_0          8-bit KV cache (q4_0 / turbo4: 8-bit keys + TurboQuant 4-bit values, 2.5x smaller than f16)
+      --kv f16|q8_0|turbo4|turbo4-kv  KV cache format (turbo4-kv: both 4-bit, experimental)
       --stream            stream layers from flash (models larger than RAM)
       --gpu               Vulkan/Metal backend (build with --features gpu; disables RL)
       --mlock             lock weights in RAM
