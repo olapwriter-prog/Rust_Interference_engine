@@ -106,11 +106,15 @@ pub struct MoefyOptions {
     pub calib: Option<Vec<u32>>,
     pub threads: usize,
     pub kmeans_iters: usize,
+    /// Most important neurons kept in an always-on shared expert (needs calibration); the rest are split into experts.
+    pub shared: usize,
+    /// Most calibration tokens used for clustering and the router.
+    pub calib_cap: usize,
 }
 
 impl Default for MoefyOptions {
     fn default() -> Self {
-        MoefyOptions { n_expert: 8, n_used: 2, calib: None, threads: 4, kmeans_iters: 8 }
+        MoefyOptions { n_expert: 8, n_used: 2, calib: None, threads: 4, kmeans_iters: 8, shared: 0, calib_cap: 1024 }
     }
 }
 
@@ -235,10 +239,14 @@ pub fn moefy(gguf: Arc<GgufFile>, opts: &MoefyOptions) -> Result<(Vec<u8>, Vec<L
         bail!(Unsupported, "model already uses mixture-of-experts layers");
     }
     let ff = c.n_ff;
-    if ff % ne != 0 {
-        bail!(Unsupported, "feed-forward size {ff} is not divisible by {ne} experts");
+    let sh = opts.shared;
+    if sh >= ff || (ff - sh) % ne != 0 {
+        bail!(Unsupported, "feed-forward size {ff} minus {sh} shared neurons is not divisible by {ne} experts");
     }
-    let m = ff / ne;
+    if sh > 0 && opts.calib.is_none() {
+        bail!(Unsupported, "shared neurons are chosen from calibration activations: pass calibration text");
+    }
+    let m = (ff - sh) / ne;
     let e = c.n_embd;
     let act = |x: f32| match c.act {
         Activation::Silu => silu(x),
@@ -248,7 +256,7 @@ pub fn moefy(gguf: Arc<GgufFile>, opts: &MoefyOptions) -> Result<(Vec<u8>, Vec<L
     // calibration: feed-forward inputs of every layer
     let calib: Option<(Vec<Vec<f32>>, usize)> = match &opts.calib {
         Some(toks) if toks.len() >= 8 => {
-            let toks = &toks[..toks.len().min(c.ctx_train).min(1024)];
+            let toks = &toks[..toks.len().min(c.ctx_train).min(opts.calib_cap)];
             let pool = Arc::new(ThreadPool::new(PoolConfig {
                 n_threads: opts.threads.max(1),
                 cores: vec![],
@@ -310,28 +318,52 @@ pub fn moefy(gguf: Arc<GgufFile>, opts: &MoefyOptions) -> Result<(Vec<u8>, Vec<L
         });
         // column norms of down: how much each neuron can move the output
         let dnorm: Vec<f32> = (0..ff).map(|i| (0..e).map(|r| dn[r * ff + i] * dn[r * ff + i]).sum::<f32>().sqrt()).collect();
-        // neuron features for clustering
+        // always-on shared neurons: the ones that move the output most on the calibration text
+        let shared_idx: Vec<usize> = if sh > 0 {
+            let n = x.map(|(_, n)| n).unwrap_or(1);
+            let imp: Vec<f32> = match &h {
+                Some(h) => (0..ff).map(|i| ((0..n).map(|t| (h[t * ff + i] * dnorm[i]).powi(2)).sum::<f32>() / n as f32).sqrt()).collect(),
+                None => dnorm.clone(),
+            };
+            let mut order: Vec<usize> = (0..ff).collect();
+            order.sort_by(|a, b| imp[*b].partial_cmp(&imp[*a]).unwrap_or(std::cmp::Ordering::Equal));
+            let mut v = order[..sh].to_vec();
+            v.sort_unstable();
+            v
+        } else {
+            Vec::new()
+        };
+        let rest: Vec<usize> = {
+            let mut is_shared = vec![false; ff];
+            shared_idx.iter().for_each(|&i| is_shared[i] = true);
+            (0..ff).filter(|&i| !is_shared[i]).collect()
+        };
+        let nr = rest.len();
+        // neuron features for clustering (routed neurons only)
         let (feat, dim) = match (&h, x) {
             (Some(h), Some((_, n))) => {
-                let mut f = vec![0.0f32; ff * n];
-                for i in 0..ff {
+                let mut f = vec![0.0f32; nr * n];
+                for (li, &i) in rest.iter().enumerate() {
                     for t in 0..n {
-                        f[i * n + t] = h[t * ff + i].abs() * dnorm[i];
+                        f[li * n + t] = h[t * ff + i].abs() * dnorm[i];
                     }
-                    normalize(&mut f[i * n..(i + 1) * n]);
+                    normalize(&mut f[li * n..(li + 1) * n]);
                 }
                 (f, n)
             }
             _ => {
-                let mut f = g.clone();
-                for i in 0..ff {
-                    normalize(&mut f[i * e..(i + 1) * e]);
+                let mut f = Vec::with_capacity(nr * e);
+                for &i in &rest {
+                    f.extend_from_slice(&g[i * e..(i + 1) * e]);
+                }
+                for li in 0..nr {
+                    normalize(&mut f[li * e..(li + 1) * e]);
                 }
                 (f, e)
             }
         };
-        let assign = balanced_kmeans(&feat, ff, dim, ne, opts.kmeans_iters);
-        let members: Vec<Vec<usize>> = (0..ne).map(|cl| (0..ff).filter(|&i| assign[i] == cl).collect()).collect();
+        let assign = balanced_kmeans(&feat, nr, dim, ne, opts.kmeans_iters);
+        let members: Vec<Vec<usize>> = (0..ne).map(|cl| (0..nr).filter(|&li| assign[li] == cl).map(|li| rest[li]).collect()).collect();
 
         // router
         let mut router = vec![0.0f32; ne * e];
@@ -413,6 +445,19 @@ pub fn moefy(gguf: Arc<GgufFile>, opts: &MoefyOptions) -> Result<(Vec<u8>, Vec<L
         w.tensor(&p("ffn_gate_exps.weight"), &[e as u64, m as u64, ne as u64], gty, encode(gty, &ge));
         w.tensor(&p("ffn_up_exps.weight"), &[e as u64, m as u64, ne as u64], gty, encode(gty, &ue));
         w.tensor(&p("ffn_down_exps.weight"), &[m as u64, e as u64, ne as u64], wty, encode(wty, &de));
+        if sh > 0 {
+            let (mut sg, mut su, mut sd) = (Vec::with_capacity(sh * e), Vec::with_capacity(sh * e), Vec::with_capacity(sh * e));
+            for &i in &shared_idx {
+                sg.extend_from_slice(&g[i * e..(i + 1) * e]);
+                su.extend_from_slice(&u[i * e..(i + 1) * e]);
+            }
+            for r in 0..e {
+                sd.extend(shared_idx.iter().map(|&i| dn[r * ff + i]));
+            }
+            w.tensor(&p("ffn_gate_shexp.weight"), &[e as u64, sh as u64], gty, encode(gty, &sg));
+            w.tensor(&p("ffn_up_shexp.weight"), &[e as u64, sh as u64], gty, encode(gty, &su));
+            w.tensor(&p("ffn_down_shexp.weight"), &[sh as u64, e as u64], wty, encode(wty, &sd));
+        }
         reports.push(LayerReport { layer: il, expert_size: m, routed_mass });
     }
     Ok((w.to_bytes(), reports))
@@ -604,6 +649,8 @@ pub fn moefy_lora(gguf: Arc<GgufFile>, opts: &MoefyLoraOptions) -> Result<(Vec<u
                 calib: opts.calib.clone(),
                 threads: opts.threads,
                 kmeans_iters: opts.kmeans_iters,
+                shared: 0,
+                calib_cap: 1024,
             },
         );
     }
@@ -624,6 +671,8 @@ pub fn moefy_lora(gguf: Arc<GgufFile>, opts: &MoefyLoraOptions) -> Result<(Vec<u
                 calib: opts.calib.clone().or_else(|| opts.specs[0].calib.clone()),
                 threads: opts.threads,
                 kmeans_iters: opts.kmeans_iters,
+                shared: 0,
+                calib_cap: 1024,
             },
         );
     }
