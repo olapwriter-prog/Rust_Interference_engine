@@ -382,12 +382,27 @@ mod windows {
             return None;
         }
         let base = buf.as_ptr() as *const u8;
+        let len = len as usize;
         let mut cores: Vec<(u8, usize)> = Vec::new();
         let mut off = 0usize;
-        while off + std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= len as usize {
-            // SAFETY: records are laid out back to back, each `Size` bytes long.
-            let info = unsafe { &*(base.add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) };
-            if info.Relationship == RelationProcessorCore {
+        // records are back to back, each `Size` bytes long, usually shorter than the union
+        // struct: walk by the header and copy each record into a zeroed struct
+        while off + 8 <= len {
+            // SAFETY: the 8-byte header (Relationship, Size) lies within the buffer.
+            let (rel, size) = unsafe {
+                (std::ptr::read_unaligned(base.add(off) as *const i32), std::ptr::read_unaligned(base.add(off + 4) as *const u32) as usize)
+            };
+            if size < 8 || off + size > len {
+                break;
+            }
+            if rel == RelationProcessorCore {
+                // SAFETY: copies at most the record's own bytes into a zeroed struct.
+                let info: SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX = unsafe {
+                    let mut info: SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX = std::mem::zeroed();
+                    let n = size.min(std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>());
+                    std::ptr::copy_nonoverlapping(base.add(off), &mut info as *mut _ as *mut u8, n);
+                    info
+                };
                 // SAFETY: the processor variant is the one filled for RelationProcessorCore.
                 let p = unsafe { info.Anonymous.Processor };
                 let gm = p.GroupMask[0];
@@ -396,10 +411,7 @@ mod windows {
                     cores.push((p.EfficiencyClass, gm.Mask.trailing_zeros() as usize));
                 }
             }
-            if info.Size == 0 {
-                break;
-            }
-            off += info.Size as usize;
+            off += size;
         }
         if cores.is_empty() {
             return None;
@@ -426,6 +438,18 @@ mod windows {
             });
         }
         Some(CpuTopology { soc: brand(), n_logical, clusters })
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    #[test]
+    fn every_core_is_found() {
+        let n_logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let t = super::windows::detect(n_logical).expect("Windows topology");
+        let cores: usize = t.clusters.iter().map(|c| c.cores.len()).sum();
+        // each physical core runs at most two logical CPUs (SMT)
+        assert!(cores * 2 >= n_logical && cores <= n_logical, "{cores} cores for {n_logical} logical CPUs: {t}");
     }
 }
 
