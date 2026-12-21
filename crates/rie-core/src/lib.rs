@@ -32,6 +32,8 @@ pub mod quant;
 pub mod rl;
 pub mod sampler;
 pub mod speech;
+pub mod stream;
+pub mod sysio;
 pub mod tensor;
 #[doc(hidden)]
 pub mod testing;

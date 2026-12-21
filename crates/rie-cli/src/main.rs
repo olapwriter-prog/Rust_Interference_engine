@@ -41,6 +41,21 @@ enum Cmd {
     },
     /// Show CPU topology, SIMD features and GPUs.
     Device,
+    /// Measure this machine (free RAM, SSD reads, cores) against a model and print the
+    /// flags to run it, ending with one JSON line ({"recommended_args": …}).
+    Autotune {
+        #[arg(short, long)]
+        model: PathBuf,
+        /// Context window to plan for.
+        #[arg(short = 'c', long, default_value_t = 4096)]
+        ctx: usize,
+        /// Random expert reads for the SSD test.
+        #[arg(long, default_value_t = 96)]
+        samples: usize,
+        /// RAM to leave for other programs, in GB.
+        #[arg(long, default_value_t = 1.5)]
+        ram_headroom_gb: f64,
+    },
     /// Write a synthetic model (random weights, real shapes) to a GGUF file for testing.
     Synth {
         /// Preset name (see `bench --synthetic`) or "tiny-<arch>".
@@ -132,6 +147,27 @@ struct Common {
     /// Stream layers from flash: run models larger than free RAM (slower, flash-bound).
     #[arg(long)]
     stream: bool,
+    /// MoE models larger than RAM: stream the routed experts from the SSD into a RAM
+    /// expert cache with direct reads, predicting the next layers' experts (TokenWing-style).
+    /// `rie autotune -m MODEL` suggests the settings for this machine.
+    #[arg(long)]
+    stream_experts: bool,
+    /// RAM for the expert cache in GB (default: free RAM minus --ram-headroom-gb minus
+    /// the rest of the model).
+    #[arg(long)]
+    expert_cache_gb: Option<f64>,
+    /// RAM to leave for other programs when sizing the expert cache, in GB.
+    #[arg(long, default_value_t = 1.5)]
+    ram_headroom_gb: f64,
+    /// Threads reading experts from the SSD.
+    #[arg(long, default_value_t = 4)]
+    io_threads: usize,
+    /// MoE layers ahead whose experts are predicted and read early (0 = off).
+    #[arg(long, default_value_t = 2)]
+    lookahead: usize,
+    /// Prompt batch while streaming experts (each expert is read about once per batch).
+    #[arg(long, default_value_t = 256)]
+    stream_batch: usize,
     /// Optional LoRA adapter GGUF (`adapter.gguf` or directory containing it).
     #[arg(long)]
     lora: Option<PathBuf>,
@@ -241,6 +277,14 @@ fn engine_config(c: &Common) -> EngineConfig {
             rie_core::KvType::F16
         }),
         stream_layers: c.stream,
+        stream_experts: c.stream_experts.then(|| rie_core::stream::StreamConfig {
+            cache_bytes: c.expert_cache_gb.map(|g| (g * 1e9) as u64),
+            headroom: (c.ram_headroom_gb * 1e9) as u64,
+            io_threads: c.io_threads.max(1),
+            lookahead: c.lookahead,
+            elastic: c.expert_cache_gb.is_none(),
+        }),
+        stream_batch: c.stream_batch,
         ..Default::default()
     }
 }
@@ -266,8 +310,8 @@ fn build_engine(c: &Common, gguf: Arc<GgufFile>) -> Result<Engine, Box<dyn std::
             return Err("this binary was built without GPU support (rebuild with --features gpu)".into());
         }
     } else {
-        let mut b = CpuBackend::with_kv_type(model.clone(), make_pool(&cfg), n_ctx, cfg.n_batch, cfg.kv_type);
-        b.set_streaming(cfg.stream_layers);
+        let mut b = CpuBackend::with_kv_type(model.clone(), make_pool(&cfg), n_ctx, cfg.batch(), cfg.kv_type);
+        cfg.apply_streaming(&mut b);
         Box::new(b)
     };
     let mut e = Engine::with_backend(model, tok, backend);
@@ -291,7 +335,17 @@ fn build_engine(c: &Common, gguf: Arc<GgufFile>) -> Result<Engine, Box<dyn std::
 
 fn open_model(c: &Common) -> Result<Arc<GgufFile>, Box<dyn std::error::Error>> {
     let path = c.model.as_ref().ok_or("--model is required")?;
-    Ok(Arc::new(GgufFile::open(path)?))
+    if c.stream || c.stream_experts {
+        Ok(Arc::new(GgufFile::open_streaming(path)?))
+    } else {
+        Ok(Arc::new(GgufFile::open(path)?))
+    }
+}
+
+fn print_stream_stats(e: &Engine) {
+    if let Some(s) = e.stream_stats() {
+        eprintln!("[{}]", s.summary());
+    }
 }
 
 fn print_stats(s: &rie_core::GenerationStats) {
@@ -326,6 +380,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("GPU: {a}");
             }
         }
+        Cmd::Autotune { model, ctx, samples, ram_headroom_gb } => autotune(&model, ctx, samples, ram_headroom_gb)?,
         Cmd::Tokstats { model, files } => {
             let g = GgufFile::open(&model)?;
             let tok = rie_core::Tokenizer::from_gguf(&g)?;
@@ -390,6 +445,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
             };
             println!();
             print_stats(&stats);
+            print_stream_stats(&e);
         }
         Cmd::Chat(a) => {
             let mut e = build_engine(&a.common, open_model(&a.common)?)?;
@@ -430,6 +486,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                 })?;
                 msgs.push(Message::new(Role::Assistant, reply));
                 print_stats(&stats);
+                print_stream_stats(&e);
             }
         }
         Cmd::Bench(a) => {
@@ -456,6 +513,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
             let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
             println!("| {name} {} | {} | pp{} | {:.2} |", e.model.main_type().name(), e.backend_name(), a.n_prompt, mean(&pp));
             println!("| {name} {} | {} | tg{} | {:.2} |", e.model.main_type().name(), e.backend_name(), a.n_gen, mean(&tg));
+            print_stream_stats(&e);
         }
         Cmd::Synth { preset, wtype, out, ctx, chat_template } => {
             let wtype = parse_type(&wtype)?;
@@ -571,4 +629,138 @@ fn parse_type(s: &str) -> Result<GgmlType, String> {
         }
     }
     Err(format!("unsupported weight type {s}"))
+}
+
+/// `rie autotune`: what this machine has free, how fast the SSD reads experts, and the
+/// flags that follow.
+fn autotune(path: &std::path::Path, ctx: usize, samples: usize, headroom_gb: f64) -> Result<(), Box<dyn std::error::Error>> {
+    use rie_core::stream::{expert_bytes, non_expert_bytes};
+    use rie_core::sysio::{aligned_span, mem_info, AlignedBuf, DirectFile};
+    let gb = |b: u64| b as f64 / 1e9;
+    let topo = CpuTopology::detect();
+    let threads = topo.recommended_threads();
+    let mem = mem_info();
+    let g = Arc::new(GgufFile::open_streaming(path)?);
+    let (model, _) = load_model_from(g)?;
+    let c = &model.cfg;
+    let experts = expert_bytes(&model);
+    let other = non_expert_bytes(&model);
+    let ple = model.ple_table.as_ref().map_or(0, |t| t.size_bytes() as u64);
+    let n_attn = c.layer_is_linear.iter().filter(|&&l| !l).count().max(if c.delta.is_some() { 0 } else { c.n_layer });
+    let kv = (2 * n_attn * c.kv_dim() * ctx.min(c.ctx_train) * 2) as u64;
+    println!(
+        "machine: {} | {} cores used by default | SIMD {}",
+        topo.soc.as_deref().unwrap_or("CPU"),
+        threads,
+        CpuFeatures::get().kernel_name()
+    );
+    match mem {
+        Some(m) => println!("RAM: {:.1} GB total, {:.1} GB free", gb(m.total), gb(m.available)),
+        None => println!("RAM: unknown on this OS"),
+    }
+    println!(
+        "model: {} ({}), {:.1} GB: {:.1} GB routed experts, {:.1} GB used every token{}, KV cache {:.2} GB at {} tokens",
+        c.name.as_deref().unwrap_or("model"),
+        c.arch_name,
+        gb(model.weight_bytes() as u64),
+        gb(experts),
+        gb(other),
+        if ple > 0 { format!(", {:.1} GB n-gram table (a few rows per token)", gb(ple)) } else { String::new() },
+        gb(kv),
+        ctx.min(c.ctx_train)
+    );
+
+    // SSD: random expert reads, one thread (latency) and four threads (throughput)
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    let base = model.gguf.data().as_ptr() as u64;
+    for l in &model.layers {
+        if let rie_core::model::Ffn::Moe(m) = &l.ffn {
+            for e in &m.experts {
+                for w in [&e.gate, &e.up, &e.down] {
+                    spans.push(aligned_span(w.data().as_ptr() as u64 - base, w.size_bytes() as u64));
+                }
+            }
+        }
+    }
+    let ssd = if spans.is_empty() {
+        None
+    } else {
+        let mut seed = 0x9E37_79B9u64;
+        let mut pick: Vec<(u64, u64)> = (0..samples.max(4))
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                spans[(seed % spans.len() as u64) as usize]
+            })
+            .collect();
+        let read = |list: &[(u64, u64)], f: &DirectFile| -> std::io::Result<u64> {
+            let mut n = 0u64;
+            for &(s, e) in list {
+                let buf = AlignedBuf::new((e - s) as usize);
+                n += unsafe { f.read_raw(s, buf.as_mut_ptr(), (e - s) as usize)? } as u64;
+            }
+            Ok(n)
+        };
+        let f = DirectFile::open(path)?;
+        let direct = f.direct;
+        let half = pick.len() / 2;
+        let t0 = Instant::now();
+        let n1 = read(&pick[..half], &f)?;
+        let lat = t0.elapsed().as_secs_f64() / half as f64;
+        let rest: Vec<(u64, u64)> = pick.split_off(half);
+        let t0 = Instant::now();
+        let n4: u64 = std::thread::scope(|sc| {
+            let hs: Vec<_> = rest
+                .chunks(rest.len().div_ceil(4))
+                .map(|ch| sc.spawn(move || DirectFile::open(path).and_then(|f| read(ch, &f)).unwrap_or(0)))
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap_or(0)).sum()
+        });
+        let bw = n4 as f64 / t0.elapsed().as_secs_f64();
+        println!(
+            "SSD: {:.1} ms per expert projection read, {:.2} GB/s with 4 threads ({} reads{})",
+            lat * 1e3,
+            bw / 1e9,
+            if direct { "direct" } else { "cached" },
+            if direct { "" } else { ", so these numbers may come from the file cache" }
+        );
+        let _ = n1;
+        Some(bw)
+    };
+
+    let headroom = (headroom_gb * 1e9) as u64;
+    let free = mem.map(|m| m.available).unwrap_or(0);
+    let resident_all = experts + other + kv;
+    let mut args = format!("-m {} -t {threads} -c {}", path.display(), ctx.min(c.ctx_train));
+    if mem.is_some() && resident_all + headroom < free {
+        println!("advice: the whole model fits in free RAM; no streaming needed.");
+    } else if experts > 0 {
+        let cache = free.saturating_sub(headroom + other + kv);
+        let active = experts as f64 * c.n_expert_used as f64 / c.n_expert.max(1) as f64 / 1.0;
+        let held = (cache as f64 / experts as f64).min(1.0);
+        println!(
+            "advice: stream the experts. A {:.1} GB expert cache holds {:.0}% of them; each token uses {:.2} GB of experts.",
+            gb(cache),
+            held * 100.0,
+            active / 1e9
+        );
+        if let Some(bw) = ssd {
+            // misses fall roughly with the share held (routing repeats experts a lot more than
+            // uniformly, so this is a pessimistic bound)
+            let miss = active * (1.0 - held);
+            if miss > 0.0 {
+                println!(
+                    "       with a cold cache the SSD alone limits decoding to about {:.1} tokens/s; warm caches do better.",
+                    bw / miss
+                );
+            }
+        }
+        args += &format!(" --stream-experts --expert-cache-gb {:.1} --io-threads 4 --lookahead 2 --stream-batch 256", gb(cache).max(0.5));
+    } else {
+        println!("advice: the model does not fit in free RAM and has no experts to stream; stream layers (slow).");
+        args += " --stream";
+    }
+    println!("{{\"recommended_args\": \"{}\"}}", args.replace('\\', "\\\\").replace('"', "\\\""));
+    Ok(())
 }

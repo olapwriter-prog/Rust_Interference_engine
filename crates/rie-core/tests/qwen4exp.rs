@@ -752,3 +752,34 @@ fn fp8_e4m3_decodes_like_the_spec() {
     assert_eq!(f(0x01), 2f32.powi(-9)); // smallest subnormal
     assert!(f(0x7F).is_nan());
 }
+
+#[test]
+fn qwen4exp_expert_streaming_is_exact() {
+    use rie_core::stream::StreamConfig;
+    let path = std::env::temp_dir().join(format!("rie-qwen4-stream-{}.gguf", std::process::id()));
+    std::fs::write(&path, build(Opts { merged: true, wtype: GgmlType::Q8_0, ple_fp8: true, seed: 41 })).unwrap();
+    let (model, _) = load_model_from(Arc::new(GgufFile::open_streaming(&path).unwrap())).unwrap();
+    let tokens = sequence();
+    let run = |be: &mut CpuBackend| -> Vec<f32> {
+        let mut out = Vec::new();
+        let mut l = vec![0.0; 16 * NV];
+        be.forward(&tokens[..16], 0, true, &mut l).unwrap();
+        out.extend_from_slice(&l);
+        let mut l1 = vec![0.0; NV];
+        for (p, &t) in tokens.iter().enumerate().skip(16) {
+            be.forward(&[t], p, false, &mut l1).unwrap();
+            out.extend_from_slice(&l1);
+        }
+        out
+    };
+    let want = run(&mut CpuBackend::new(model.clone(), pool(2), 64, 16));
+    let mut be = CpuBackend::new(model, pool(2), 64, 16);
+    be.set_streaming(true);
+    be.set_expert_streaming(StreamConfig { cache_bytes: Some(0), io_threads: 1, lookahead: 2, elastic: false, ..Default::default() })
+        .unwrap();
+    let got = run(&mut be);
+    let s = be.stream_stats().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(s.demand_reads + s.prefetch_reads > 0, "{}", s.summary());
+    assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "streamed Qwen4 logits differ ({})", s.summary());
+}

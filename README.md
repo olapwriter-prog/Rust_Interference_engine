@@ -23,6 +23,7 @@ rie device                                      # SoC clusters, SIMD features, G
 | Limited RAM, apps get killed | Zero-copy **mmap** of the GGUF file (the OS can page weights in and out), optional `mlock`, **f16, 8-bit or 4-bit TurboQuant KV cache**, **ring-buffer KV for sliding-window layers** (Gemma 2/3 keep only `window + batch` positions there), and **layer streaming** (`--stream`) for models larger than free RAM. |
 | Long contexts eat RAM and bandwidth | **TurboQuant KV cache** (`--kv turbo4`, [details](docs/turboquant.md)): values are rotated by a random Hadamard transform, centred and stored as 4-bit Lloyd–Max codes; keys stay 8-bit. The cache is 2.5× smaller than f16, perplexity +3.6% on Qwen2.5-0.5B, and 14% faster at a 3k context. Attention never decompresses the cache (int8 byte-shuffle kernels: NEON `tbl`, AVX2 `pshufb`). |
 | Big models | `rie quantize` (F32/F16 → 4-bit) and `rie moefy` (dense → mixture of experts with a calibrated router: only the top-k experts run per token). |
+| MoE models larger than RAM (laptops too) | **Expert streaming** (`--stream-experts`, after [TokenWing](https://github.com/runmyai/tokenwing)): routed experts are read from the SSD with direct reads (`FILE_FLAG_NO_BUFFERING` / `O_DIRECT`) into a RAM expert cache sized from free RAM, the next two layers' experts are predicted and read ahead, demand reads go first, eviction by decayed use counts, and prompts run layer by layer in large batches. Bit-identical results. `rie autotune -m MODEL` prints the flags for the machine. Works on Windows, Linux, macOS and Android; see [docs/expert-streaming.md](docs/expert-streaming.md), which also walks through Qwen4-35B-A3B on a 32 GB Windows laptop. |
 | Chat apps re-send the whole conversation | **Prompt-prefix reuse**: only tokens after the longest prefix shared with the previous request are evaluated. |
 | GPUs vary widely (Adreno, Mali, Xclipse, PowerVR, Apple) | `rie-gpu` runs the **entire forward pass in portable WGSL** via wgpu (Vulkan on Android, Metal on iOS). No f16 or subgroup extensions needed; weights are uploaded once and only the logits come back to the CPU. |
 
@@ -33,6 +34,10 @@ Snapdragon 8 Elite / 8 Elite Gen 5 (Oryon), 8 Gen 3/2/1, 7-series · Dimensity 9
 Cores are classified from frequency, `cpu_capacity` and micro-architecture. For example, on
 Snapdragon 8 Gen 3 it picks X4 + 5×A720 (6 threads) and skips the A520s; on Tensor G4 it picks
 X4 + 3×A720; on 8 Elite all 8 Oryon cores. These cases are covered by unit tests.
+
+On **Windows** laptops and desktops, `rie device` reads the P-cores and E-cores of Intel hybrid
+CPUs (e.g. Core i5-1345U: 2 P + 8 E) and counts one thread per physical core; `--stream` and
+`--stream-experts` use `PrefetchVirtualMemory`/`VirtualUnlock` and unbuffered reads there.
 
 ## Supported models
 

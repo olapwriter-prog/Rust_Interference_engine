@@ -35,6 +35,53 @@ pub struct EngineConfig {
     /// Stream layers from flash (for models larger than free RAM), see
     /// [`CpuBackend::set_streaming`].
     pub stream_layers: bool,
+    /// Stream the routed experts of MoE models from storage into a RAM expert cache
+    /// (TokenWing-style), see [`CpuBackend::set_expert_streaming`].
+    pub stream_experts: Option<crate::stream::StreamConfig>,
+    /// Prompt batch while streaming experts: each layer's experts are read about once per
+    /// batch, so long prompts run layer by layer over large batches.
+    pub stream_batch: usize,
+}
+
+impl EngineConfig {
+    /// Whether the model file should be opened for streaming (no read-ahead of the whole file).
+    pub fn streaming(&self) -> bool {
+        self.stream_layers || self.stream_experts.is_some()
+    }
+
+    /// Max tokens per forward pass for these settings.
+    pub fn batch(&self) -> usize {
+        if self.stream_experts.is_some() {
+            self.n_batch.max(self.stream_batch)
+        } else {
+            self.n_batch
+        }
+    }
+
+    /// Apply the streaming settings to a CPU backend (expert streaming falls back to layer
+    /// streaming, with one line on stderr, for models without MoE layers).
+    pub fn apply_streaming(&self, backend: &mut CpuBackend) {
+        backend.set_streaming(self.stream_layers);
+        if let Some(sc) = &self.stream_experts {
+            match backend.set_expert_streaming(sc.clone()) {
+                Ok(()) => {
+                    if let Some(s) = backend.stream_stats() {
+                        eprintln!(
+                            "rie: streaming experts from storage: {} slots, {} reads, {} I/O threads, lookahead {}",
+                            s.slots,
+                            if s.direct { "direct" } else { "cached (the file system refused direct reads)" },
+                            sc.io_threads,
+                            sc.lookahead
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("rie: expert streaming unavailable ({e}); streaming layers instead");
+                    backend.set_streaming(true);
+                }
+            }
+        }
+    }
 }
 
 impl Default for EngineConfig {
@@ -48,6 +95,8 @@ impl Default for EngineConfig {
             mlock: false,
             kv_type: KvType::F16,
             stream_layers: false,
+            stream_experts: None,
+            stream_batch: 256,
         }
     }
 }
@@ -186,6 +235,12 @@ pub fn load_model(path: impl AsRef<Path>) -> Result<(Arc<Model>, Arc<Tokenizer>)
     load_model_from(gguf)
 }
 
+/// Like [`load_model`] without reading the whole file ahead (for streaming).
+pub fn load_model_streaming(path: impl AsRef<Path>) -> Result<(Arc<Model>, Arc<Tokenizer>)> {
+    let gguf = Arc::new(GgufFile::open_streaming(path)?);
+    load_model_from(gguf)
+}
+
 pub fn load_model_from(gguf: Arc<GgufFile>) -> Result<(Arc<Model>, Arc<Tokenizer>)> {
     let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
     let model = Arc::new(Model::load(gguf)?);
@@ -210,14 +265,14 @@ impl Engine {
     /// Load a GGUF model on the CPU backend.
     pub fn load(path: impl AsRef<Path>, cfg: EngineConfig) -> Result<Self> {
         let path = path.as_ref();
-        let (model, tokenizer) = load_model(path)?;
+        let (model, tokenizer) = if cfg.streaming() { load_model_streaming(path)? } else { load_model(path)? };
         if cfg.mlock {
             model.gguf.lock_in_memory();
         }
         let n_ctx = cfg.n_ctx.min(model.cfg.ctx_train).max(16);
         let pool = make_pool(&cfg);
-        let mut backend = CpuBackend::with_kv_type(model.clone(), pool, n_ctx, cfg.n_batch, cfg.kv_type);
-        backend.set_streaming(cfg.stream_layers);
+        let mut backend = CpuBackend::with_kv_type(model.clone(), pool, n_ctx, cfg.batch(), cfg.kv_type);
+        cfg.apply_streaming(&mut backend);
         let mut eng = Self::with_backend(model, tokenizer, Box::new(backend));
         if let Some(lora_path) = active_adapter_path(path) {
             let sel = LoraSelection::load(&lora_path, eng.model.cfg.n_layer)?;
@@ -253,6 +308,11 @@ impl Engine {
     pub fn n_ctx(&self) -> usize {
         self.backend.n_ctx()
     }
+    /// Counters of the expert cache when the backend streams experts from storage.
+    pub fn stream_stats(&self) -> Option<crate::stream::StreamStats> {
+        self.backend.stream_stats()
+    }
+
     pub fn n_cached(&self) -> usize {
         self.cached.len()
     }

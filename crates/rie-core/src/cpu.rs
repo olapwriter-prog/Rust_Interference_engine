@@ -72,6 +72,10 @@ impl CpuTopology {
         if let Some(t) = apple::detect(n_logical) {
             return t;
         }
+        #[cfg(windows)]
+        if let Some(t) = windows::detect(n_logical) {
+            return t;
+        }
         CpuTopology {
             soc: None,
             n_logical,
@@ -319,6 +323,109 @@ mod apple {
             });
         }
         Some(CpuTopology { soc, n_logical, clusters })
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+
+    /// CPU brand string from CPUID (e.g. "13th Gen Intel(R) Core(TM) i5-1345U").
+    fn brand() -> Option<String> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::__cpuid;
+            #[allow(unused_unsafe)]
+            // SAFETY: CPUID is available on every x86_64 CPU.
+            let words: Vec<u32> = unsafe {
+                if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+                    return None;
+                }
+                (0x8000_0002u32..=0x8000_0004)
+                    .flat_map(|l| {
+                        let r = __cpuid(l);
+                        [r.eax, r.ebx, r.ecx, r.edx]
+                    })
+                    .collect()
+            };
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let s = String::from_utf8_lossy(&bytes).trim_matches(char::from(0)).trim().to_string();
+            return (!s.is_empty()).then_some(s);
+        }
+        #[allow(unreachable_code)]
+        None
+    }
+
+    /// Physical cores and their efficiency class (Intel hybrid CPUs: P-cores have the
+    /// higher class). One logical CPU per physical core is listed, so SMT siblings are not
+    /// counted as cores.
+    pub fn detect(n_logical: usize) -> Option<CpuTopology> {
+        let mut len: u32 = 0;
+        // SAFETY: the first call only reports the buffer size.
+        unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut len) };
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        // SAFETY: the buffer holds `len` bytes, 8-byte aligned.
+        let ok = unsafe {
+            GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                buf.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+                &mut len,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let base = buf.as_ptr() as *const u8;
+        let mut cores: Vec<(u8, usize)> = Vec::new();
+        let mut off = 0usize;
+        while off + std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= len as usize {
+            // SAFETY: records are laid out back to back, each `Size` bytes long.
+            let info = unsafe { &*(base.add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) };
+            if info.Relationship == RelationProcessorCore {
+                // SAFETY: the processor variant is the one filled for RelationProcessorCore.
+                let p = unsafe { info.Anonymous.Processor };
+                let gm = p.GroupMask[0];
+                // logical CPUs of processor group 0 (the group this process runs in)
+                if gm.Group == 0 && gm.Mask != 0 {
+                    cores.push((p.EfficiencyClass, gm.Mask.trailing_zeros() as usize));
+                }
+            }
+            if info.Size == 0 {
+                break;
+            }
+            off += info.Size as usize;
+        }
+        if cores.is_empty() {
+            return None;
+        }
+        let top = cores.iter().map(|c| c.0).max().unwrap_or(0);
+        let hybrid = cores.iter().any(|c| c.0 != top);
+        let ids = |p: bool| -> Vec<usize> { cores.iter().filter(|c| (c.0 == top) == p).map(|c| c.1).collect() };
+        let mut clusters = vec![Cluster {
+            kind: CoreKind::Performance,
+            cores: ids(true),
+            max_freq_khz: 0,
+            capacity: None,
+            uarch: Some(if hybrid { "P-core" } else { "core" }),
+        }];
+        if hybrid {
+            // Intel E-cores (Gracemont, Crestmont, Skymont) are full out-of-order cores and
+            // help with both prompt compute and memory bandwidth: they count as cores here.
+            clusters.push(Cluster {
+                kind: CoreKind::Performance,
+                cores: ids(false),
+                max_freq_khz: 0,
+                capacity: None,
+                uarch: Some("E-core"),
+            });
+        }
+        Some(CpuTopology { soc: brand(), n_logical, clusters })
     }
 }
 

@@ -116,6 +116,7 @@ pub struct GgufFile {
     pub tensors: Vec<TensorInfo>,
     tensor_index: HashMap<String, usize>,
     storage: Storage,
+    path: Option<std::path::PathBuf>,
 }
 
 struct Reader<'a> {
@@ -193,15 +194,34 @@ impl<'a> Reader<'a> {
 impl GgufFile {
     /// Memory-map and parse a GGUF file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path, true)
+    }
+
+    /// Memory-map and parse a GGUF file without asking the OS to read all of it ahead:
+    /// for streaming models larger than RAM, where only the touched parts should load.
+    pub fn open_streaming(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path, false)
+    }
+
+    fn open_with(path: impl AsRef<Path>, read_ahead: bool) -> Result<Self> {
         let file = File::open(path.as_ref())?;
         // SAFETY: the file must not be truncated while mapped; model files are read-only assets.
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
         #[cfg(unix)]
-        {
+        if read_ahead {
             // Weights are streamed sequentially once per token: hint the kernel accordingly.
             let _ = mmap.advise(memmap2::Advice::WillNeed);
         }
-        Self::parse(Storage::Mmap(mmap))
+        #[cfg(not(unix))]
+        let _ = read_ahead;
+        let mut g = Self::parse(Storage::Mmap(mmap))?;
+        g.path = Some(path.as_ref().to_path_buf());
+        Ok(g)
+    }
+
+    /// The file this model was opened from (None when parsed from memory).
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// Parse a GGUF image held in memory (used by tests and by apps that load from assets).
@@ -265,7 +285,7 @@ impl GgufFile {
             tensor_index.insert(name.clone(), out.len());
             out.push(TensorInfo { name, dims, ty, offset, size_bytes });
         }
-        Ok(GgufFile { version, metadata, tensors: out, tensor_index, storage })
+        Ok(GgufFile { version, metadata, tensors: out, tensor_index, storage, path: None })
     }
 
     pub fn data(&self) -> &[u8] {

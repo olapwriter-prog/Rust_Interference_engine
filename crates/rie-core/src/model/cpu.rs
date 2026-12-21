@@ -8,6 +8,7 @@ use crate::lora::{ExpertLora, LayerLora, LoraAdapter, LoraPair};
 use crate::model::config::{DeltaConfig, DeltaVariant};
 use crate::ops::{gelu_tanh, rmsnorm, rmsnorm_inplace, silu, Rope};
 use crate::quant::{quantize_row_q8_0, BlockQ8_0, GgmlType, QK};
+use crate::stream::{ExpertStreamer, StreamConfig, StreamStats};
 use crate::threadpool::ThreadPool;
 use std::sync::Arc;
 
@@ -127,6 +128,10 @@ pub struct CpuBackend {
     lora: Option<Arc<LoraAdapter>>,
     /// per-layer feed-forward inputs, recorded for calibration (see [`CpuBackend::capture_ffn_inputs`])
     ffn_capture: Option<Vec<Vec<f32>>>,
+    /// RAM expert cache fed from the SSD (see [`CpuBackend::set_expert_streaming`])
+    expert_stream: Option<Arc<ExpertStreamer>>,
+    /// MoE layers ahead whose experts are predicted while streaming
+    lookahead: usize,
     /// Qwen4: token ids by position (the PLE hash reads each token's predecessors)
     tok_hist: Vec<u32>,
     /// Qwen4: PLE conv history, `(kernel - 1) * ngram` rows of `n_hc * n_embd` values
@@ -140,8 +145,9 @@ pub struct CpuBackend {
 struct MoeScratch {
     logits: Vec<f32>,
     xg: Vec<f32>,
-    yg: Vec<f32>,
     ys: Vec<f32>,
+    /// every routed expert's output rows, summed in expert order at the end
+    yall: Vec<f32>,
 }
 
 impl CpuBackend {
@@ -277,8 +283,8 @@ impl CpuBackend {
             moe: MoeScratch {
                 logits: vec![0.0; max_batch * c.n_expert.max(1)],
                 xg: vec![0.0; max_batch * c.n_embd],
-                yg: vec![0.0; max_batch * c.n_embd],
                 ys: vec![0.0; max_batch * c.n_embd],
+                yall: Vec::new(),
             },
             scores: vec![0.0; nt * n_ctx],
             cos: vec![0.0; max_batch * half],
@@ -290,6 +296,8 @@ impl CpuBackend {
             stream: false,
             lora: None,
             ffn_capture: None,
+            expert_stream: None,
+            lookahead: 2,
             tok_hist: if c.ple.is_some() { vec![0; n_ctx] } else { Vec::new() },
             ple_conv,
             qsa_cache,
@@ -330,6 +338,73 @@ impl CpuBackend {
     /// weights every token (flash bandwidth bound).
     pub fn set_streaming(&mut self, on: bool) {
         self.stream = on;
+    }
+
+    /// TokenWing-style expert streaming for MoE models larger than RAM: the routed experts
+    /// are read from the model file into a RAM cache of expert slots, with the next
+    /// layers' experts predicted and prefetched (see [`crate::stream`]). The rest of the
+    /// model stays memory-mapped. The model must have been opened from a file.
+    pub fn set_expert_streaming(&mut self, cfg: StreamConfig) -> Result<()> {
+        let path = self
+            .model
+            .gguf
+            .path()
+            .map(|p| p.to_path_buf())
+            .ok_or_else(|| crate::Error::Unsupported("expert streaming needs a model file".into()))?;
+        let c = &self.model.cfg;
+        // memory outside the expert cache: weights touched every token, KV cache, scratch
+        let other = crate::stream::non_expert_bytes(&self.model) + self.kv_bytes() as u64 + (self.max_batch * c.n_embd * 64) as u64;
+        self.lookahead = cfg.lookahead;
+        self.expert_stream = Some(Arc::new(ExpertStreamer::new(self.model.clone(), path, cfg, other)?));
+        Ok(())
+    }
+
+    /// Counters of the expert cache, if streaming.
+    pub fn stream_stats(&self) -> Option<StreamStats> {
+        self.expert_stream.as_ref().map(|s| s.stats())
+    }
+
+    /// Experts of the first MoE layers predicted from the token embeddings at the start of
+    /// a forward pass (later layers are predicted by the MoE blocks themselves).
+    fn predict_first_layers(&mut self, emb: &[f32], n: usize) {
+        if n > PREDICT_MAX_TOKENS || (!self.stream && self.expert_stream.is_none()) {
+            return;
+        }
+        let model = self.model.clone();
+        let pool = self.pool.clone();
+        for (d, l) in model.layers.iter().enumerate().take(self.lookahead) {
+            if let Ffn::Moe(m) = &l.ffn {
+                let mut lg = vec![0.0f32; n * m.router.rows];
+                let preds = predict_moe_experts(&pool, &mut self.acts, m, &emb[..n * m.router.cols], n, &mut lg);
+                match &self.expert_stream {
+                    Some(s) => s.prefetch(d, &preds, d + 1),
+                    None => model.advise_moe_experts(d, &preds, false),
+                }
+            }
+        }
+    }
+
+    /// Memory hints at the start of layer `il` when streaming layers through the memory
+    /// map: read the next layer ahead and drop the previous one. MoE experts are handled
+    /// by the predictions instead.
+    fn advise_around(&self, il: usize) {
+        if !self.stream {
+            return;
+        }
+        let model = &self.model;
+        let moe = |l: usize| matches!(model.layers.get(l).map(|x| &x.ffn), Some(Ffn::Moe(_)));
+        if moe(il + 1) {
+            model.advise_moe_experts(il + 1, &[], false);
+        } else {
+            model.advise_layer(il + 1, false);
+        }
+        if il > 0 {
+            if self.expert_stream.is_some() {
+                model.advise_moe_experts(il - 1, &[], true);
+            } else {
+                model.advise_layer(il - 1, true);
+            }
+        }
     }
 
     /// Start recording the normalized input of every feed-forward block (calibration for
@@ -393,27 +468,15 @@ impl CpuBackend {
         if pos0 == 0 {
             self.reset_recurrent();
         }
+        if let Some(st) = &self.expert_stream {
+            st.advance(n);
+        }
+        if self.stream || self.expert_stream.is_some() {
+            let emb = self.x[..n * e].to_vec();
+            self.predict_first_layers(&emb, n);
+        }
         for (il, lw) in model.layers.iter().enumerate() {
-            if self.stream {
-                if c.n_expert > 0 {
-                    // TokenWing 2-layer lookahead: predict top-k experts for il+1 and il+2
-                    for look in [il + 1, il + 2] {
-                        if let Some(next_lw) = model.layers.get(look) {
-                            if let Ffn::Moe(m) = &next_lw.ffn {
-                                let preds = predict_moe_experts(pool, &mut self.acts, m, &self.x[..n * e], n, &mut self.moe);
-                                model.advise_moe_experts(look, &preds, false);
-                            } else {
-                                model.advise_layer(look, false);
-                            }
-                        }
-                    }
-                } else {
-                    model.advise_layer(il + 1, false);
-                }
-                if il > 0 {
-                    model.advise_layer(il - 1, true);
-                }
-            }
+            self.advise_around(il);
             let lora_arc = self.lora.clone();
             let lora_ref = lora_arc.as_deref();
             let layer_lora = lora_ref.and_then(|la| la.layers.get(il));
@@ -466,20 +529,32 @@ impl CpuBackend {
                     layer_lora.and_then(|ll| ll.ffn_up.as_ref()),
                     layer_lora.and_then(|ll| ll.ffn_down.as_ref()),
                 ),
-                Ffn::Moe(m) => moe_ffn(
-                    pool,
-                    &mut self.acts,
-                    m,
-                    &self.xn[..n * e],
-                    n,
-                    c.act,
-                    &mut self.moe,
-                    &mut self.gate,
-                    &mut self.up,
-                    &mut self.o[..n * e],
-                    lora_ref,
-                    layer_lora,
-                ),
+                Ffn::Moe(m) => {
+                    let es = self.expert_stream.clone();
+                    let look = moe_lookahead(&model, il, if self.stream || es.is_some() { self.lookahead } else { 0 });
+                    let (mdl, layer_stream) = (model.clone(), self.stream);
+                    let mut cb = |layer: usize, ex: &[usize], dist: usize| match &es {
+                        Some(s) => s.prefetch(layer, ex, dist),
+                        None if layer_stream => mdl.advise_moe_experts(layer, ex, false),
+                        None => {}
+                    };
+                    let io = MoeIo { stream: es.as_deref().filter(|s| s.streams(il)).map(|s| (s, il)), look, on_predict: Some(&mut cb) };
+                    moe_ffn(
+                        pool,
+                        &mut self.acts,
+                        m,
+                        &self.xn[..n * e],
+                        n,
+                        c.act,
+                        &mut self.moe,
+                        &mut self.gate,
+                        &mut self.up,
+                        &mut self.o[..n * e],
+                        lora_ref,
+                        layer_lora,
+                        io,
+                    )
+                }
             }
             if let Some(w) = &lw.post_ffn_norm {
                 for t in 0..n {
@@ -559,13 +634,15 @@ impl CpuBackend {
             self.tok_hist[pos0..pos0 + n].copy_from_slice(tokens);
         }
 
+        if let Some(st) = &self.expert_stream {
+            st.advance(n);
+        }
+        if self.stream || self.expert_stream.is_some() {
+            let emb = self.xn[..n * e].to_vec();
+            self.predict_first_layers(&emb, n);
+        }
         for (il, lw) in model.layers.iter().enumerate() {
-            if self.stream {
-                model.advise_layer(il + 1, false);
-                if il > 0 {
-                    model.advise_layer(il - 1, true);
-                }
-            }
+            self.advise_around(il);
             let lora_ref = self.lora.clone();
             let layer_lora = lora_ref.as_deref().and_then(|la| la.layers.get(il));
             if let Some(pw) = &lw.ple {
@@ -622,20 +699,32 @@ impl CpuBackend {
                     layer_lora.and_then(|ll| ll.ffn_up.as_ref()),
                     layer_lora.and_then(|ll| ll.ffn_down.as_ref()),
                 ),
-                Ffn::Moe(m) => moe_ffn(
-                    pool,
-                    &mut self.acts,
-                    m,
-                    &self.xn[..n * e],
-                    n,
-                    c.act,
-                    &mut self.moe,
-                    &mut self.gate,
-                    &mut self.up,
-                    &mut self.o[..n * e],
-                    lora_ref.as_deref(),
-                    layer_lora,
-                ),
+                Ffn::Moe(m) => {
+                    let es = self.expert_stream.clone();
+                    let look = moe_lookahead(&model, il, if self.stream || es.is_some() { self.lookahead } else { 0 });
+                    let (mdl, layer_stream) = (model.clone(), self.stream);
+                    let mut cb = |layer: usize, ex: &[usize], dist: usize| match &es {
+                        Some(s) => s.prefetch(layer, ex, dist),
+                        None if layer_stream => mdl.advise_moe_experts(layer, ex, false),
+                        None => {}
+                    };
+                    let io = MoeIo { stream: es.as_deref().filter(|s| s.streams(il)).map(|s| (s, il)), look, on_predict: Some(&mut cb) };
+                    moe_ffn(
+                        pool,
+                        &mut self.acts,
+                        m,
+                        &self.xn[..n * e],
+                        n,
+                        c.act,
+                        &mut self.moe,
+                        &mut self.gate,
+                        &mut self.up,
+                        &mut self.o[..n * e],
+                        lora_ref.as_deref(),
+                        layer_lora,
+                        io,
+                    )
+                }
             }
             hc_combine(&mut self.x[..n * hd_all], &self.o[..n * e], &self.hc.inj[..n * nh], n, nh, e);
         }
@@ -1034,6 +1123,9 @@ impl Backend for CpuBackend {
         CpuBackend::set_lora(self, lora);
         Ok(())
     }
+    fn stream_stats(&self) -> Option<StreamStats> {
+        CpuBackend::stream_stats(self)
+    }
 }
 
 /// `out = down(act(gate·x) * up·x)` for `n` rows of `x`, with optional LoRA adapters.
@@ -1085,17 +1177,27 @@ fn dense_ffn_triples(
     }
 }
 
+/// The MoE layers `il + 1 ..= il + depth`, with their distance from `il`.
+fn moe_lookahead(model: &Model, il: usize, depth: usize) -> Vec<(usize, &MoeFfn, usize)> {
+    (1..=depth)
+        .filter_map(|d| match model.layers.get(il + d).map(|l| &l.ffn) {
+            Some(Ffn::Moe(m)) => Some((il + d, m, d)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// TokenWing-style 2-layer lookahead: predict top-k experts for a future MoE layer
 /// from the current residual stream so streaming only prefetches likely experts.
-fn predict_moe_experts(pool: &ThreadPool, acts: &mut QuantActs, m: &MoeFfn, x: &[f32], n: usize, sc: &mut MoeScratch) -> Vec<usize> {
+fn predict_moe_experts(pool: &ThreadPool, acts: &mut QuantActs, m: &MoeFfn, x: &[f32], n: usize, logits: &mut [f32]) -> Vec<usize> {
     let e = m.router.cols;
     let ne = m.router.rows;
     acts.prepare(pool, x, n, e, &formats_for(&[&m.router]));
-    matmul(pool, acts, &m.router, &mut sc.logits[..n * ne]);
+    matmul(pool, acts, &m.router, &mut logits[..n * ne]);
     let mut picked = Vec::with_capacity(n * m.n_used);
     let mut idx: Vec<usize> = (0..ne).collect();
     for t in 0..n {
-        let l = &sc.logits[t * ne..(t + 1) * ne];
+        let l = &logits[t * ne..(t + 1) * ne];
         idx.sort_unstable_by(|&a, &b| l[b].partial_cmp(&l[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
         picked.extend_from_slice(&idx[..m.n_used.min(ne)]);
     }
@@ -1310,9 +1412,29 @@ fn delta_forward(
     }
 }
 
+/// Where a MoE block gets its routed experts, and whom it tells what the next layers will
+/// probably need.
+pub(crate) struct MoeIo<'a> {
+    /// RAM expert cache and this block's layer (`None`: experts are read through the
+    /// memory map).
+    pub stream: Option<(&'a ExpertStreamer, usize)>,
+    /// Later MoE layers to predict, with their distance from this one.
+    pub look: Vec<(usize, &'a MoeFfn, usize)>,
+    /// Receives `(layer, predicted experts, distance)`.
+    pub on_predict: Option<&'a mut PredictSink<'a>>,
+}
+
+/// Callback receiving `(layer, predicted experts, distance)`.
+pub(crate) type PredictSink<'a> = dyn FnMut(usize, &[usize], usize) + 'a;
+
+/// Batches up to this size predict the next layers' experts (larger ones are prompt
+/// chunks, which read each expert once per layer anyway).
+const PREDICT_MAX_TOKENS: usize = 4;
+
 /// Mixture of experts: softmax router → top-k → (optionally renormalized) weighted sum of
 /// expert FFNs, plus an optional gated shared expert. Tokens are grouped per expert so
-/// each selected expert's weights are streamed once per batch.
+/// each selected expert's weights are streamed once per batch. The weighted sum always
+/// runs in expert order, so streaming does not change the result.
 #[allow(clippy::too_many_arguments)]
 fn moe_ffn(
     pool: &ThreadPool,
@@ -1327,6 +1449,7 @@ fn moe_ffn(
     out: &mut [f32],
     lora: Option<&LoraAdapter>,
     layer_lora: Option<&LayerLora>,
+    io: MoeIo<'_>,
 ) {
     let e = m.router.cols;
     let ne = m.router.rows;
@@ -1345,35 +1468,25 @@ fn moe_ffn(
             assign[i].push((t, if m.unit_weights { 1.0 } else { l[i] / norm }));
         }
     }
-    out[..n * e].fill(0.0);
-    for (ex, list) in assign.iter().enumerate() {
-        if list.is_empty() {
-            continue;
-        }
-        let k = list.len();
-        for (j, &(t, _)) in list.iter().enumerate() {
-            sc.xg[j * e..(j + 1) * e].copy_from_slice(&x[t * e..(t + 1) * e]);
-        }
-        let ex_lora: Option<&ExpertLora> = layer_lora.and_then(|ll| ll.experts.get(ex));
-        dense_ffn_triples(
-            pool,
-            acts,
-            &m.experts[ex],
-            &sc.xg[..k * e],
-            k,
-            act,
-            gate,
-            up,
-            &mut sc.yg[..k * e],
-            lora,
-            ex_lora.and_then(|el| el.gate.as_ref()),
-            ex_lora.and_then(|el| el.up.as_ref()),
-            ex_lora.and_then(|el| el.down.as_ref()),
-        );
-        for (j, &(t, w)) in list.iter().enumerate() {
-            out[t * e..(t + 1) * e].iter_mut().zip(&sc.yg[j * e..(j + 1) * e]).for_each(|(o, y)| *o += w * y);
-        }
+    let mut needed: Vec<usize> = (0..ne).filter(|&x| !assign[x].is_empty()).collect();
+    // Streaming: experts already in RAM first, then the rest, in windows that fit the
+    // layer's slots. The first window is pinned now, so its reads overlap the shared
+    // expert; each next window is pinned (its reads start) while the current one computes.
+    let mut windows: Vec<Vec<usize>> = Vec::new();
+    let mut acquired = None;
+    if let Some((st, layer)) = io.stream {
+        let res = st.resident(layer, &needed);
+        let mut order: Vec<usize> = needed.iter().zip(&res).filter(|(_, &r)| r).map(|(&x, _)| x).collect();
+        order.extend(needed.iter().zip(&res).filter(|(_, &r)| !r).map(|(&x, _)| x));
+        needed = order;
+        let w = st.window(layer);
+        let chunk = if needed.len() <= w { w } else { (w / 2).max(1) };
+        windows = needed.chunks(chunk).map(|c| c.to_vec()).collect();
+        windows.reverse();
+        acquired = windows.pop().map(|c| (st.acquire(layer, &c), c));
     }
+
+    // shared expert first: its output helps predict the next layers (TokenWing)
     if let Some(sh) = &m.shared {
         dense_ffn_triples(
             pool,
@@ -1393,7 +1506,90 @@ fn moe_ffn(
         for t in 0..n {
             let xt = &x[t * e..(t + 1) * e];
             let scale = m.shared_gate.as_ref().map(|g| 1.0 / (1.0 + (-crate::kernels::dot_f32(g, xt)).exp())).unwrap_or(1.0);
-            out[t * e..(t + 1) * e].iter_mut().zip(&sc.ys[t * e..(t + 1) * e]).for_each(|(o, y)| *o += scale * y);
+            sc.ys[t * e..(t + 1) * e].iter_mut().for_each(|y| *y *= scale);
+        }
+    }
+    if let Some(cb) = io.on_predict {
+        if !io.look.is_empty() && n <= PREDICT_MAX_TOKENS {
+            // prediction input: this layer's input plus its shared-expert output
+            let mut pin = x[..n * e].to_vec();
+            if m.shared.is_some() {
+                pin.iter_mut().zip(&sc.ys[..n * e]).for_each(|(a, b)| *a += b);
+            }
+            for &(layer, next, dist) in &io.look {
+                let mut lg = vec![0.0f32; n * next.router.rows];
+                let preds = predict_moe_experts(pool, acts, next, &pin, n, &mut lg);
+                cb(layer, &preds, dist);
+            }
+        }
+    }
+
+    // routed experts, each output kept until the weighted sum
+    let rows_before: Vec<usize> = assign
+        .iter()
+        .scan(0, |acc, l| {
+            let r = *acc;
+            *acc += l.len();
+            Some(r)
+        })
+        .collect();
+    let total_rows: usize = assign.iter().map(|l| l.len()).sum();
+    if sc.yall.len() < total_rows * e {
+        sc.yall.resize(total_rows * e, 0.0);
+    }
+    let compute = |ex: usize, ffn: &DenseFfn, sc: &mut MoeScratch, acts: &mut QuantActs, gate: &mut [f32], up: &mut [f32]| {
+        let list = &assign[ex];
+        let k = list.len();
+        for (j, &(t, _)) in list.iter().enumerate() {
+            sc.xg[j * e..(j + 1) * e].copy_from_slice(&x[t * e..(t + 1) * e]);
+        }
+        let ex_lora: Option<&ExpertLora> = layer_lora.and_then(|ll| ll.experts.get(ex));
+        let r0 = rows_before[ex];
+        dense_ffn_triples(
+            pool,
+            acts,
+            ffn,
+            &sc.xg[..k * e],
+            k,
+            act,
+            gate,
+            up,
+            &mut sc.yall[r0 * e..(r0 + k) * e],
+            lora,
+            ex_lora.and_then(|el| el.gate.as_ref()),
+            ex_lora.and_then(|el| el.up.as_ref()),
+            ex_lora.and_then(|el| el.down.as_ref()),
+        );
+    };
+    match io.stream {
+        Some((st, layer)) => {
+            let mut cur = acquired;
+            while let Some((a, list)) = cur.take() {
+                let next = windows.pop().map(|c| (st.acquire(layer, &c), c));
+                for &ex in &list {
+                    let [g, u, d] = st.weights(&a, ex);
+                    compute(ex, &DenseFfn { gate: g, up: u, down: d }, sc, acts, gate, up);
+                }
+                st.release(a);
+                cur = next;
+            }
+        }
+        None => {
+            for &ex in &needed {
+                compute(ex, &m.experts[ex], sc, acts, gate, up);
+            }
+        }
+    }
+    out[..n * e].fill(0.0);
+    for (ex, list) in assign.iter().enumerate() {
+        let r0 = rows_before[ex];
+        for (j, &(t, w)) in list.iter().enumerate() {
+            out[t * e..(t + 1) * e].iter_mut().zip(&sc.yall[(r0 + j) * e..(r0 + j + 1) * e]).for_each(|(o, y)| *o += w * y);
+        }
+    }
+    if m.shared.is_some() {
+        for t in 0..n {
+            out[t * e..(t + 1) * e].iter_mut().zip(&sc.ys[t * e..(t + 1) * e]).for_each(|(o, y)| *o += y);
         }
     }
 }

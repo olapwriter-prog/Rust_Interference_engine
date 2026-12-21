@@ -24,7 +24,7 @@ pub mod tts;
 pub mod ui;
 
 use rie_core::constrain::{ArgType, ToolSig};
-use rie_core::engine::{load_model, make_pool, Engine, EngineConfig, GenerateParams};
+use rie_core::engine::{load_model, load_model_streaming, make_pool, Engine, EngineConfig, GenerateParams};
 use rie_core::memory::{Kind, MemoryStore};
 use rie_core::model::cpu::{CpuBackend, KvType};
 use rie_core::rl::{AdapterConfig, Step};
@@ -52,6 +52,8 @@ pub struct ServerConfig {
     pub mlock: bool,
     /// Stream layers from flash (models larger than RAM).
     pub stream: bool,
+    /// Stream the routed experts of MoE models from storage into a RAM expert cache.
+    pub stream_experts: Option<rie_core::stream::StreamConfig>,
     pub gpu: bool,
     /// Grammar-constrain tool calls (default on).
     pub constrain: bool,
@@ -102,6 +104,7 @@ impl Default for ServerConfig {
             kv: KvType::F16,
             mlock: false,
             stream: false,
+            stream_experts: None,
             gpu: false,
             constrain: true,
             rl: false,
@@ -683,7 +686,8 @@ pub fn tool_result_failed(content: &str) -> bool {
 
 /// Load the model and build the engine according to `cfg`.
 pub fn build_engine(cfg: &ServerConfig) -> Result<Engine, String> {
-    let (model, tok) = load_model(&cfg.model).map_err(|e| e.to_string())?;
+    let streaming = cfg.stream || cfg.stream_experts.is_some();
+    let (model, tok) = if streaming { load_model_streaming(&cfg.model) } else { load_model(&cfg.model) }.map_err(|e| e.to_string())?;
     if cfg.mlock {
         model.gguf.lock_in_memory();
     }
@@ -709,10 +713,11 @@ pub fn build_engine(cfg: &ServerConfig) -> Result<Engine, String> {
         n_batch: cfg.n_batch,
         kv_type: cfg.kv,
         stream_layers: cfg.stream,
+        stream_experts: cfg.stream_experts.clone(),
         ..Default::default()
     };
-    let mut backend = CpuBackend::with_kv_type(model.clone(), make_pool(&ecfg), n_ctx, ecfg.n_batch, ecfg.kv_type);
-    backend.set_streaming(ecfg.stream_layers);
+    let mut backend = CpuBackend::with_kv_type(model.clone(), make_pool(&ecfg), n_ctx, ecfg.batch(), ecfg.kv_type);
+    ecfg.apply_streaming(&mut backend);
     let mut engine = Engine::with_backend(model, tok, Box::new(backend));
     if let Some(lp) = lora_path {
         let sel = rie_core::lora::LoraSelection::load(&lp, engine.model.cfg.n_layer).map_err(|e| e.to_string())?;
@@ -1544,6 +1549,26 @@ pub fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
                 c.kv = KvType::parse(&v).ok_or_else(|| format!("unknown --kv {v} (f16, q8_0, turbo4, turbo4-kv)"))?;
             }
             "--stream" => c.stream = true,
+            "--stream-experts" => {
+                c.stream_experts.get_or_insert_with(Default::default);
+            }
+            "--expert-cache-gb" => {
+                let gb: f64 = val(&mut i)?.parse().map_err(|_| "bad --expert-cache-gb")?;
+                let sc = c.stream_experts.get_or_insert_with(Default::default);
+                sc.cache_bytes = Some((gb * 1e9) as u64);
+                sc.elastic = false;
+            }
+            "--ram-headroom-gb" => {
+                let gb: f64 = val(&mut i)?.parse().map_err(|_| "bad --ram-headroom-gb")?;
+                c.stream_experts.get_or_insert_with(Default::default).headroom = (gb * 1e9) as u64;
+            }
+            "--io-threads" => {
+                let n: usize = val(&mut i)?.parse().map_err(|_| "bad --io-threads")?;
+                c.stream_experts.get_or_insert_with(Default::default).io_threads = n.max(1);
+            }
+            "--lookahead" => {
+                c.stream_experts.get_or_insert_with(Default::default).lookahead = val(&mut i)?.parse().map_err(|_| "bad --lookahead")?;
+            }
             "--memory" => c.memory = Some(PathBuf::from(val(&mut i)?)),
             "--memory-size" => c.memory_size = val(&mut i)?.parse().map_err(|_| "bad --memory-size")?,
             "--recall" => c.recall = val(&mut i)?.parse().map_err(|_| "bad --recall")?,
@@ -1637,6 +1662,12 @@ usage: rie-server -m MODEL.gguf [options]
   -ctk/-ctv q8_0          8-bit KV cache (q4_0 / turbo4: 8-bit keys + TurboQuant 4-bit values, 2.5x smaller than f16)
       --kv f16|q8_0|turbo4|turbo4-kv  KV cache format (turbo4-kv: both 4-bit, experimental)
       --stream            stream layers from flash (models larger than RAM)
+      --stream-experts    MoE models larger than RAM: stream routed experts from the SSD into a
+                          RAM expert cache with direct reads and 2-layer-ahead prediction
+      --expert-cache-gb N RAM for the expert cache (default: free RAM minus headroom)
+      --ram-headroom-gb N RAM left for other programs (default 1.5)
+      --io-threads N      SSD reader threads (default 4)
+      --lookahead N       MoE layers predicted ahead (default 2, 0 = off)
       --gpu               Vulkan/Metal backend (build with --features gpu; disables RL)
       --mlock             lock weights in RAM
       --no-constrain      do not grammar-constrain tool calls

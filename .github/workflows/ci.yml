@@ -69,6 +69,27 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
       - run: cargo test -p rie-gpu
 
+  windows:
+    name: Windows x86_64 (expert streaming, hybrid-core detection)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p rie-cli -p rie-server
+      # direct expert reads go through FILE_FLAG_NO_BUFFERING on NTFS here
+      - run: cargo test --release -p rie-core
+      - name: streamed and plain runs give the same text
+        shell: bash
+        run: |
+          ./target/release/rie device
+          ./target/release/rie synth tiny-qwen3moe --wtype Q4_0 -o tiny-moe.gguf
+          ./target/release/rie autotune -m tiny-moe.gguf --samples 16
+          ./target/release/rie run -m tiny-moe.gguf -p "the phone" -n 24 --seed 3 > plain.txt
+          ./target/release/rie run -m tiny-moe.gguf -p "the phone" -n 24 --seed 3 --stream-experts --expert-cache-gb 0.0001 --io-threads 2 > streamed.txt
+          ./target/release/rie run -m tiny-moe.gguf -p "the phone" -n 24 --seed 3 --stream > layers.txt
+          cmp plain.txt streamed.txt
+          cmp plain.txt layers.txt
+
   android-binary:
     name: Static ARM64 rie binary for phones (adb / Termux)
     runs-on: ubuntu-24.04

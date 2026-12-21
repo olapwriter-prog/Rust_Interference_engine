@@ -13,6 +13,7 @@ pub fn is_moe(m: &Model) -> bool {
 use crate::error::{bail, Error, Result};
 use crate::gguf::{GgufFile, TensorInfo};
 use crate::quant::GgmlType;
+use crate::sysio::Advice;
 use crate::tensor::Weight;
 use std::sync::Arc;
 
@@ -509,30 +510,26 @@ impl Model {
         Ok(Model { cfg, token_embd, output_norm, hc_head, ple_table, ple_scale, output, rope_factors, layers, gguf })
     }
 
-    /// Layer streaming: ask the OS to start reading layer `il` from flash
+    /// Layer streaming: ask the OS to start reading layer `il` from storage
     /// (`release == false`), or to drop its pages from RAM (`release == true`). Dropped
     /// pages of a read-only mapping are transparently re-read on next use, so models
     /// larger than free RAM keep running instead of being killed by the low-memory killer.
     /// No-op for models held in memory.
     pub fn advise_layer(&self, il: usize, release: bool) {
-        #[cfg(unix)]
         if self.gguf.is_mapped() {
             if let Some(l) = self.layers.get(il) {
-                let adv = if release { libc::MADV_DONTNEED } else { libc::MADV_WILLNEED };
+                let adv = if release { Advice::DontNeed } else { Advice::WillNeed };
                 l.all_weights().iter().for_each(|w| w.advise(adv));
             }
         }
-        #[cfg(not(unix))]
-        let _ = (il, release);
     }
 
     /// TokenWing-style selective MoE streaming: prefetch/release only non-routed weights
     /// plus the predicted/selected expert indices instead of all `N` experts.
     pub fn advise_moe_experts(&self, il: usize, experts: &[usize], release: bool) {
-        #[cfg(unix)]
         if self.gguf.is_mapped() {
             if let Some(l) = self.layers.get(il) {
-                let adv = if release { libc::MADV_DONTNEED } else { libc::MADV_WILLNEED };
+                let adv = if release { Advice::DontNeed } else { Advice::WillNeed };
                 for w in l.non_routed_weights() {
                     w.advise(adv);
                 }
@@ -547,8 +544,6 @@ impl Model {
                 }
             }
         }
-        #[cfg(not(unix))]
-        let _ = (il, experts, release);
     }
 
     /// Total bytes of weights (as stored).
@@ -604,6 +599,10 @@ pub trait Backend: Send {
     /// last `forward` produced, `rows × n_embd`. Used by the online-learning adapters.
     /// Backends that cannot provide them return `None` (adapters are then disabled).
     fn hidden(&self) -> Option<&[f32]> {
+        None
+    }
+    /// Counters of the expert cache when streaming experts from storage.
+    fn stream_stats(&self) -> Option<crate::stream::StreamStats> {
         None
     }
     /// Attach or clear an adapter (`adapter.gguf`) for LoRA inference.
