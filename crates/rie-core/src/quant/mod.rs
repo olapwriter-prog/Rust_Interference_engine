@@ -28,6 +28,9 @@ pub enum GgmlType {
     Q4_K,
     Q5_K,
     Q6_K,
+    /// 8-bit float (1 sign, 4 exponent, 3 mantissa bits; "E4M3FN"): FP8 checkpoint tables
+    /// that converters keep byte for byte (Qwen4's per-layer embedding table).
+    F8_E4M3,
 }
 
 impl GgmlType {
@@ -46,6 +49,7 @@ impl GgmlType {
             13 => Self::Q5_K,
             14 => Self::Q6_K,
             30 => Self::BF16,
+            43 => Self::F8_E4M3,
             _ => return None,
         })
     }
@@ -64,12 +68,13 @@ impl GgmlType {
             Self::Q5_K => 13,
             Self::Q6_K => 14,
             Self::BF16 => 30,
+            Self::F8_E4M3 => 43,
         }
     }
     /// Elements per block.
     pub fn block_size(self) -> usize {
         match self {
-            Self::F32 | Self::F16 | Self::BF16 => 1,
+            Self::F32 | Self::F16 | Self::BF16 | Self::F8_E4M3 => 1,
             Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => QK,
             _ => QK_K,
         }
@@ -89,6 +94,7 @@ impl GgmlType {
             Self::Q4_K => 144,
             Self::Q5_K => 176,
             Self::Q6_K => 210,
+            Self::F8_E4M3 => 1,
         }
     }
     pub fn row_bytes(self, n: usize) -> usize {
@@ -112,6 +118,7 @@ impl GgmlType {
             Self::Q4_K => "Q4_K",
             Self::Q5_K => "Q5_K",
             Self::Q6_K => "Q6_K",
+            Self::F8_E4M3 => "F8_E4M3",
         }
     }
     /// Which activation format the fast dot kernel for this weight type consumes.
@@ -119,7 +126,7 @@ impl GgmlType {
         match self {
             Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => ActFormat::Q8_0,
             Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::Q2_K | Self::Q3_K => ActFormat::Q8K,
-            Self::F32 | Self::F16 | Self::BF16 => ActFormat::F32,
+            Self::F32 | Self::F16 | Self::BF16 | Self::F8_E4M3 => ActFormat::F32,
         }
     }
 }
@@ -217,6 +224,27 @@ pub fn quantize_row_q8_k(x: &[f32], out: &mut [BlockQ8K]) {
     }
 }
 
+/// Value of one E4M3FN byte (no infinities; `0x7F`/`0xFF` are NaN).
+pub fn fp8_e4m3_to_f32(b: u8) -> f32 {
+    let sign = if b & 0x80 != 0 { -1.0f32 } else { 1.0 };
+    let exp = ((b >> 3) & 0xF) as i32;
+    let man = (b & 7) as f32;
+    if exp == 0xF && b & 7 == 7 {
+        return f32::NAN;
+    }
+    if exp == 0 {
+        sign * man / 8.0 * 2f32.powi(-6)
+    } else {
+        sign * (1.0 + man / 8.0) * 2f32.powi(exp - 7)
+    }
+}
+
+/// All 256 E4M3FN values.
+pub fn fp8_e4m3_table() -> &'static [f32; 256] {
+    static T: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::array::from_fn(|i| fp8_e4m3_to_f32(i as u8)))
+}
+
 /// Dequantize `n` contiguous elements (a whole number of blocks) of `ty` from `src` into `dst`.
 pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
     let n = dst.len();
@@ -235,6 +263,12 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
         GgmlType::BF16 => {
             for (d, c) in dst.iter_mut().zip(src.chunks_exact(2)) {
                 *d = bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32();
+            }
+        }
+        GgmlType::F8_E4M3 => {
+            let lut = fp8_e4m3_table();
+            for (d, &b) in dst.iter_mut().zip(src) {
+                *d = lut[b as usize];
             }
         }
         _ => {

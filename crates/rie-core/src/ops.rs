@@ -59,6 +59,9 @@ pub struct Rope {
     pub inv_freq: Vec<f32>,
     /// Magnitude scaling applied to cos/sin (YaRN attention factor; 1.0 otherwise).
     pub mscale: f32,
+    /// Interleaved M-RoPE (Qwen4): pairs outside the time/height/width sections read the
+    /// fourth position component, which is 0 for text, so they are not rotated.
+    pub frozen: Vec<bool>,
 }
 
 impl Rope {
@@ -75,13 +78,30 @@ impl Rope {
                 f
             })
             .collect();
-        Rope { dim, neox, inv_freq, mscale: 1.0 }
+        Rope { dim, neox, inv_freq, mscale: 1.0, frozen: Vec::new() }
+    }
+
+    /// Apply llama.cpp's interleaved M-RoPE (`GGML_ROPE_TYPE_IMROPE`) sections for text
+    /// positions `[p, p, p, 0]`: pair `i` (sector `i % sum(sections)`) rotates with `p` if
+    /// its sector belongs to the interleaved t/h/w part, otherwise it stays as it is.
+    pub fn set_imrope_sections(&mut self, sections: [usize; 4]) {
+        let total: usize = sections.iter().sum();
+        if total == 0 {
+            return;
+        }
+        self.frozen = (0..self.dim / 2)
+            .map(|i| {
+                let sector = i % total;
+                let k = sector % 3;
+                sector >= 3 * sections[k]
+            })
+            .collect();
     }
 
     /// Fill `cos`/`sin` (length dim/2) for position `pos`.
     pub fn table(&self, pos: usize, cos: &mut [f32], sin: &mut [f32]) {
         for (i, f) in self.inv_freq.iter().enumerate() {
-            let theta = pos as f32 * f;
+            let theta = if self.frozen.get(i) == Some(&true) { 0.0 } else { pos as f32 * f };
             let (s, c) = theta.sin_cos();
             cos[i] = c * self.mscale;
             sin[i] = s * self.mscale;

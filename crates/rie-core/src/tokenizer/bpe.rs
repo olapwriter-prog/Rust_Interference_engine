@@ -10,6 +10,9 @@ const QWEN2: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|
 const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 const GPT4O: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const DIGITS: &str = r"\p{N}";
+/// llama.cpp `LLAMA_VOCAB_PRE_TYPE_QWEN35` (Qwen3.5 and Qwen4).
+const QWEN35: &str =
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub struct Bpe {
     ranks: HashMap<(String, String), u32>,
@@ -51,6 +54,7 @@ impl Bpe {
         let pats: Vec<&str> = match pre {
             "llama3" | "llama-bpe" | "llama-v3" | "smaug-bpe" | "falcon3" | "pixtral" => vec![LLAMA3],
             "qwen2" | "deepseek-r1-qwen" | "megrez" | "hunyuan" => vec![QWEN2],
+            "qwen35" | "qwen4" => vec![QWEN35],
             "smollm" | "starcoder" | "refact" | "codeshell" | "exaone" | "minerva-7b" | "command-r" => vec![DIGITS, GPT2],
             "gpt-4o" | "llama4" | "kimi-k2" => vec![GPT4O],
             "gpt2" | "gpt-2" | "default" | "olmo" | "jais" | "stablelm2" | "mpt" | "phi-2" | "granite" => vec![GPT2],
@@ -140,4 +144,24 @@ pub fn decode(text: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// llama.cpp's Qwen3.5/Qwen4 pre-tokenizer: case-insensitive contractions, single
+    /// digits, punctuation runs that keep their trailing newline.
+    #[test]
+    fn qwen4_pre_tokenizer_splits_like_llama_cpp() {
+        // a vocabulary holding exactly the expected pre-tokens, so each maps to one id
+        let pieces = ["I", "'M", "\u{120}ready", "\u{120}", "1", "2", "3", "\u{120}x", "!!\u{10A}"];
+        let vocab: HashMap<String, u32> = pieces.iter().enumerate().map(|(i, p)| (p.to_string(), i as u32)).collect();
+        for pre in ["qwen4", "qwen35"] {
+            let bpe = Bpe::new(&[], pre).unwrap();
+            let mut out = Vec::new();
+            bpe.encode("I'M ready 123 x!!\n", &vocab, &mut out);
+            assert_eq!(out, vec![0, 1, 2, 3, 4, 5, 6, 7, 8], "{pre}");
+        }
+    }
 }

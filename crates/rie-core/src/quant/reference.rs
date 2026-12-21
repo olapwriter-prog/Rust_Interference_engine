@@ -210,7 +210,7 @@ pub fn dequantize_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
                 }
             }
         }
-        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => unreachable!("not a block type"),
+        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::F8_E4M3 => unreachable!("not a block type"),
     }
 }
 

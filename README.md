@@ -47,13 +47,27 @@ X4 + 3×A720; on 8 Elite all 8 Oryon cores. These cases are covered by unit test
 | `qwen3moe` | **Qwen3-30B-A3B** and other Qwen3 mixture-of-experts models (CPU backend) |
 | `qwen2moe` | Qwen1.5-MoE / Qwen2-MoE (shared expert, CPU backend) |
 | `llama` + `*_exps` tensors | Mixtral-style MoE (CPU backend) |
+| `qwen35`, `qwen35moe` | Qwen3.5 dense and MoE hybrids (Gated DeltaNet + gated attention, CPU backend) |
+| `qwen4exp` | **Qwen4-35B-A3B** text, Qwen3.8-Flash-Next (CPU backend; see below) |
+
+**Qwen4** (`qwen4exp`, as llama.cpp writes it) runs its full text model: Gated DeltaNet layers
+with llama.cpp's tiled value heads, gated attention with **QSA sparse attention** (each query
+reads the best `top_k / compress_ratio` pooled key blocks plus its own unfinished block, which is
+exactly dense attention until a context of about `top_k` tokens), **hyper-connections** (4
+residual streams mixed by a low-rank gate before every block; the last mixer is the output norm),
+**PLE n-gram hash embeddings** (rows read straight from the memory-mapped table; FP8 tables
+supported), interleaved M-RoPE sections for text positions, and the gated shared-expert MoE.
+Merged tensors written by current converters (`attn_qkv_gate`, `ssm_beta_alpha`,
+`hc_*_down_inject`, `ffn_gate_up_exps`) load as they are. The MTP drafter block and the vision
+tower are skipped (no speculative decoding, text only). `tests/qwen4exp.rs` checks every token
+against an independent implementation of llama.cpp's `qwen4exp` graph.
 
 **Quantizations:** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K
-(so Q4_K_M, Q5_K_M, Q6_K and Q8_0 files all work). Fast int8 SIMD paths exist for Q4_0, Q4_1,
+(so Q4_K_M, Q5_K_M, Q6_K and Q8_0 files all work), plus F8_E4M3 tables. Fast int8 SIMD paths exist for Q4_0, Q4_1,
 Q5_0, Q5_1, Q8_0, Q4_K, Q5_K and Q6_K; Q2_K/Q3_K use a generic path.
 
 **Tokenizers:** SentencePiece-BPE (`llama`) and byte-level BPE (`gpt2`) with the Llama-3,
-Qwen2, GPT-2, SmolLM and GPT-4o pre-tokenizers. **Chat templates:** Llama 3, ChatML (Qwen,
+Qwen2, Qwen3.5/Qwen4, GPT-2, SmolLM and GPT-4o pre-tokenizers. **Chat templates:** Llama 3, ChatML (Qwen,
 SmolLM), Gemma, Phi-3, Mistral, Granite, all auto-detected.
 
 ### Picking a model for a phone
@@ -247,9 +261,10 @@ cargo test -p rie-core --target aarch64-unknown-linux-gnu   # needs qemu-user + 
 * MoE models run on the CPU backend only (the GPU backend reports them as unsupported, and
   the C/Kotlin/Swift API falls back to the CPU). Each token is routed to its top-k experts,
   and during prompt processing tokens are grouped by expert.
-* Not supported yet: gpt-oss and DeepSeek-style MoE, vision/audio towers, YaRN
-  beyond the trained context, IQ*/TQ* quantizations, speculative
-  decoding, SME2 kernels (Armv9.2: Dimensity 9500, 8 Elite Gen 5, Apple M4/A19).
+* Not supported yet: gpt-oss and DeepSeek-style MoE, vision/audio towers, YaRN beyond the
+  trained context, IQ*/TQ* quantizations (for Qwen4 use the Q4_K_M/Q6_K/Q8_0 files, not
+  UD-IQ4_XS), Hadamard-folded (`prism.hadamard`) files, speculative decoding including
+  Qwen4's MTP drafter, SME2 kernels (Armv9.2: Dimensity 9500, 8 Elite Gen 5, Apple M4/A19).
 * When the context fills up during generation, the oldest half of the conversation (after
   `n_keep` tokens) is dropped and the rest is re-evaluated, so generation continues
   (`GenerateParams::context_shift`, on by default). The 8-bit KV cache works on both the CPU

@@ -3,7 +3,7 @@
 pub mod config;
 pub mod cpu;
 
-pub use config::{Activation, Arch, ModelConfig};
+pub use config::{Activation, Arch, DeltaVariant, HcConfig, ModelConfig, PleConfig, QsaConfig};
 
 /// True if any layer uses a mixture-of-experts feed-forward block.
 pub fn is_moe(m: &Model) -> bool {
@@ -29,6 +29,42 @@ pub struct DeltaLayerWeights {
     pub out_proj: Weight,
 }
 
+/// One hyper-connection mixer (Qwen4): `norm` (`[n × n_embd]` gammas, one row per
+/// stream), the low-rank gate `up(silu(down(x)/n))`, and the per-stream `inject` weights
+/// that scale the block output added back to each stream (absent on the final mixer).
+pub struct HcWeights {
+    pub norm: Vec<f32>,
+    /// `[low_rank, n × n_embd]`
+    pub down: Weight,
+    /// `[n × n_embd, low_rank]`
+    pub up: Weight,
+    /// `[n, n × n_embd]`
+    pub inject: Option<Weight>,
+}
+
+/// QSA indexer of one full-attention layer (Qwen4).
+pub struct QsaWeights {
+    /// `[n_head × head_dim, n_embd]`
+    pub q_proj: Weight,
+    /// `[head_dim, n_embd]`
+    pub k_proj: Weight,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+}
+
+/// PLE block of one layer (Qwen4).
+pub struct PleWeights {
+    /// `[n_hc × n_embd, n_embd]`
+    pub key: Weight,
+    /// `[n_embd, n_embd]`
+    pub value: Weight,
+    pub norm_key: Vec<f32>,
+    pub norm_query: Vec<f32>,
+    pub norm_conv: Vec<f32>,
+    /// Depthwise causal conv, `[n_hc × n_embd][kernel]` (tap 0 is the oldest).
+    pub conv: Vec<f32>,
+}
+
 pub struct LayerWeights {
     pub attn_norm: Vec<f32>,
     pub wq: Weight,
@@ -45,6 +81,12 @@ pub struct LayerWeights {
     pub ffn_norm: Vec<f32>,
     pub ffn: Ffn,
     pub post_ffn_norm: Option<Vec<f32>>,
+    /// Hyper-connection mixers before the attention and feed-forward blocks (Qwen4; they
+    /// replace `attn_norm` / `ffn_norm`, which are then empty).
+    pub hc_attn: Option<HcWeights>,
+    pub hc_ffn: Option<HcWeights>,
+    pub qsa: Option<QsaWeights>,
+    pub ple: Option<PleWeights>,
 }
 
 /// Gated feed-forward block `down(act(gate·x) * up·x)`.
@@ -94,6 +136,22 @@ impl Ffn {
 }
 
 impl LayerWeights {
+    /// Small per-layer weights besides the attention/DeltaNet and feed-forward matrices.
+    fn extra_weights(&self) -> Vec<&Weight> {
+        let mut v = Vec::new();
+        for h in self.hc_attn.iter().chain(self.hc_ffn.iter()) {
+            v.extend([&h.down, &h.up]);
+            v.extend(h.inject.iter());
+        }
+        if let Some(q) = &self.qsa {
+            v.extend([&q.q_proj, &q.k_proj]);
+        }
+        if let Some(p) = &self.ple {
+            v.extend([&p.key, &p.value]);
+        }
+        v
+    }
+
     pub fn all_weights(&self) -> Vec<&Weight> {
         let mut v = if let Some(d) = &self.delta {
             vec![&d.in_proj_qkv, &d.in_proj_z, &d.in_proj_b, &d.in_proj_a, &d.out_proj]
@@ -101,6 +159,7 @@ impl LayerWeights {
             vec![&self.wq, &self.wk, &self.wv, &self.wo]
         };
         v.extend(self.ffn.weights());
+        v.extend(self.extra_weights());
         v
     }
 
@@ -119,6 +178,7 @@ impl LayerWeights {
                 }
             }
         }
+        v.extend(self.extra_weights());
         v
     }
 }
@@ -127,7 +187,14 @@ impl LayerWeights {
 pub struct Model {
     pub cfg: ModelConfig,
     pub token_embd: Weight,
+    /// Empty for Qwen4, whose final hyper-connection mixer (`hc_head`) is the output norm.
     pub output_norm: Vec<f32>,
+    /// Final hyper-connection mixer (Qwen4).
+    pub hc_head: Option<HcWeights>,
+    /// PLE n-gram table `[rows, head_dim]` (Qwen4), read a few rows per token.
+    pub ple_table: Option<Weight>,
+    /// Per-tensor scale of an FP8 PLE table (1 otherwise).
+    pub ple_scale: f32,
     pub output: Weight,
     pub rope_factors: Option<Vec<f32>>,
     pub layers: Vec<LayerWeights>,
@@ -156,13 +223,81 @@ impl Model {
         let opt = |name: &str| -> Result<Option<Weight>> { g.tensor(name).map(|t| weight(g, t)).transpose() };
         let vec = |name: &str| -> Result<Vec<f32>> { Ok(get(name)?.to_f32()) };
         let opt_vec = |name: &str| -> Result<Option<Vec<f32>>> { Ok(opt(name)?.map(|w| w.to_f32())) };
+        // a vector of `len` values whatever its stored shape (gammas, conv kernels)
+        let flat = |name: &str, len: usize| -> Result<Vec<f32>> {
+            let t = g.tensor(name).ok_or_else(|| Error::Missing(format!("tensor {name}")))?;
+            if t.n_elements() as usize != len {
+                bail!(Format, "{name}: {} values, expected {len}", t.n_elements());
+            }
+            let mut out = vec![0.0; len];
+            crate::quant::dequantize_row(t.ty, g.tensor_data(t), &mut out);
+            Ok(out)
+        };
+        let shape = |name: &str, w: &Weight, rows: usize, cols: usize| -> Result<()> {
+            if w.rows != rows || w.cols != cols {
+                bail!(Format, "{name}: shape {}x{}, expected {rows}x{cols}", w.rows, w.cols);
+            }
+            Ok(())
+        };
+        // a weight stored either merged as `[a | b]` rows or as two tensors
+        let split2 = |merged: &str, a: &str, b: &str, rows_a: usize, rows_b: usize| -> Result<(Weight, Weight)> {
+            match opt(merged)? {
+                Some(m) => {
+                    if m.rows != rows_a + rows_b {
+                        bail!(Format, "{merged}: {} rows, expected {}", m.rows, rows_a + rows_b);
+                    }
+                    Ok((m.slice_rows(0, rows_a), m.slice_rows(rows_a, rows_b)))
+                }
+                None => Ok((get(a)?, get(b)?)),
+            }
+        };
+        let qwen4 = cfg.arch == Arch::Qwen4Exp;
+        let hc_dim = cfg.hc.as_ref().map_or(0, |h| h.n * cfg.n_embd);
+        let load_hc = |prefix: &str, with_inject: bool| -> Result<HcWeights> {
+            let hc = cfg.hc.as_ref().ok_or_else(|| Error::Missing("hyper-connection config".into()))?;
+            let (n, lr) = (hc.n, hc.low_rank);
+            let norm = flat(&format!("{prefix}_norm.weight"), hc_dim)?;
+            let up = get(&format!("{prefix}_up.weight"))?;
+            shape(&format!("{prefix}_up"), &up, hc_dim, lr)?;
+            let (down, inject) = if with_inject {
+                let (d, i) = split2(
+                    &format!("{prefix}_down_inject.weight"),
+                    &format!("{prefix}_down.weight"),
+                    &format!("{prefix}_inject.weight"),
+                    lr,
+                    n,
+                )?;
+                shape(&format!("{prefix}_inject"), &i, n, hc_dim)?;
+                (d, Some(i))
+            } else {
+                (get(&format!("{prefix}_down.weight"))?, None)
+            };
+            shape(&format!("{prefix}_down"), &down, lr, hc_dim)?;
+            Ok(HcWeights { norm, down, up, inject })
+        };
 
         let token_embd = get("token_embd.weight")?;
         if token_embd.cols != cfg.n_embd {
             bail!(Format, "token_embd has {} columns, expected {}", token_embd.cols, cfg.n_embd);
         }
         let output = opt("output.weight")?.unwrap_or_else(|| token_embd.clone());
-        let output_norm = vec("output_norm.weight")?;
+        let (output_norm, hc_head) =
+            if qwen4 { (Vec::new(), Some(load_hc("output_hc", false)?)) } else { (vec("output_norm.weight")?, None) };
+        let (ple_table, ple_scale) = match &cfg.ple {
+            None => (None, 1.0),
+            Some(pc) => {
+                let t = get("per_layer_token_embd.weight")?;
+                let need = (0..pc.n_heads).map(|h| pc.offsets[h] + pc.vocab_sizes[h]).max().unwrap_or(0);
+                if t.cols != pc.head_dim || (t.rows as u64) < need {
+                    bail!(Format, "per_layer_token_embd: shape {}x{}, the PLE heads need {need}x{}", t.rows, t.cols, pc.head_dim);
+                }
+                let scale = match g.tensor("per_layer_token_embd.scale") {
+                    Some(_) => flat("per_layer_token_embd.scale", 1)?[0],
+                    None => 1.0,
+                };
+                (Some(t), scale)
+            }
+        };
         let rope_factors = match opt_vec("rope_freqs.weight")? {
             Some(v) => Some(v),
             None => opt_vec("rope_factors_short.weight")?,
@@ -178,10 +313,9 @@ impl Model {
             let (wq, wk, wv, wo, delta) = if is_linear {
                 let dc = cfg.delta.as_ref().ok_or_else(|| Error::Missing("delta config".into()))?;
                 let (cd, vd, nv) = (dc.conv_dim(), dc.value_dim(), dc.n_v_heads);
-                let in_proj_qkv = get(&p("attn_qkv.weight"))?;
-                let in_proj_z = get(&p("attn_gate.weight"))?;
-                let in_proj_b = get(&p("ssm_beta.weight"))?;
-                let in_proj_a = get(&p("ssm_alpha.weight"))?;
+                // converters write the shared-input pairs merged ([qkv | z], [beta | alpha])
+                let (in_proj_qkv, in_proj_z) = split2(&p("attn_qkv_gate.weight"), &p("attn_qkv.weight"), &p("attn_gate.weight"), cd, vd)?;
+                let (in_proj_b, in_proj_a) = split2(&p("ssm_beta_alpha.weight"), &p("ssm_beta.weight"), &p("ssm_alpha.weight"), nv, nv)?;
                 let out_proj = get(&p("ssm_out.weight"))?;
                 for (name, w, rows, cols) in [
                     ("attn_qkv", &in_proj_qkv, cd, cfg.n_embd),
@@ -194,10 +328,10 @@ impl Model {
                         bail!(Format, "blk.{il}.{name}: shape {}x{}, expected {rows}x{cols}", w.rows, w.cols);
                     }
                 }
-                let conv_w = vec(&p("ssm_conv1d.weight"))?;
-                let dt_bias = vec(&p("ssm_dt.bias"))?;
-                let a_log = vec(&p("ssm_a"))?;
-                let norm_w = vec(&p("ssm_norm.weight"))?;
+                let conv_w = flat(&p("ssm_conv1d.weight"), cd * dc.conv_kernel)?;
+                let dt_bias = flat(&p("ssm_dt.bias"), nv)?;
+                let a_log = flat(&p("ssm_a"), nv)?;
+                let norm_w = flat(&p("ssm_norm.weight"), dc.v_head_dim)?;
                 (
                     empty_w(),
                     empty_w(),
@@ -229,16 +363,28 @@ impl Model {
                     }
                     Ok(w)
                 };
-                let g_all = stacked("ffn_gate_exps.weight", ff, cfg.n_embd)?;
-                let u_all = stacked("ffn_up_exps.weight", ff, cfg.n_embd)?;
                 let d_all = stacked("ffn_down_exps.weight", cfg.n_embd, ff)?;
-                let experts = (0..ne)
-                    .map(|x| DenseFfn {
-                        gate: g_all.slice_rows(x * ff, ff),
-                        up: u_all.slice_rows(x * ff, ff),
-                        down: d_all.slice_rows(x * cfg.n_embd, cfg.n_embd),
-                    })
-                    .collect();
+                let experts = if g.tensor(&p("ffn_gate_up_exps.weight")).is_some() {
+                    // fused per expert: ff gate rows, then ff up rows
+                    let gu = stacked("ffn_gate_up_exps.weight", 2 * ff, cfg.n_embd)?;
+                    (0..ne)
+                        .map(|x| DenseFfn {
+                            gate: gu.slice_rows(2 * x * ff, ff),
+                            up: gu.slice_rows((2 * x + 1) * ff, ff),
+                            down: d_all.slice_rows(x * cfg.n_embd, cfg.n_embd),
+                        })
+                        .collect()
+                } else {
+                    let g_all = stacked("ffn_gate_exps.weight", ff, cfg.n_embd)?;
+                    let u_all = stacked("ffn_up_exps.weight", ff, cfg.n_embd)?;
+                    (0..ne)
+                        .map(|x| DenseFfn {
+                            gate: g_all.slice_rows(x * ff, ff),
+                            up: u_all.slice_rows(x * ff, ff),
+                            down: d_all.slice_rows(x * cfg.n_embd, cfg.n_embd),
+                        })
+                        .collect()
+                };
                 let shared = match opt(&p("ffn_gate_shexp.weight"))? {
                     Some(gate) => Some(DenseFfn { gate, up: get(&p("ffn_up_shexp.weight"))?, down: get(&p("ffn_down_shexp.weight"))? }),
                     None => None,
@@ -275,8 +421,49 @@ impl Model {
                 }
                 Ffn::Dense(DenseFfn { gate, up, down })
             };
+            let qsa = match &cfg.qsa {
+                Some(qc) if qc.layers[il] => {
+                    let q_proj = get(&p("indexer.q_proj.weight"))?;
+                    let k_proj = get(&p("indexer.k_proj.weight"))?;
+                    shape(&p("indexer.q_proj"), &q_proj, qc.n_head * qc.head_dim, cfg.n_embd)?;
+                    shape(&p("indexer.k_proj"), &k_proj, qc.head_dim, cfg.n_embd)?;
+                    if qc.head_dim < cfg.rope_dim {
+                        bail!(Format, "indexer head size {} is smaller than the rotary dimension {}", qc.head_dim, cfg.rope_dim);
+                    }
+                    Some(QsaWeights {
+                        q_proj,
+                        k_proj,
+                        q_norm: flat(&p("indexer.q_norm.weight"), qc.head_dim)?,
+                        k_norm: flat(&p("indexer.k_norm.weight"), qc.head_dim)?,
+                    })
+                }
+                _ => None,
+            };
+            let ple = match &cfg.ple {
+                Some(pc) if pc.layer == il => {
+                    let key = get(&p("ple_key.weight"))?;
+                    let value = get(&p("ple_value.weight"))?;
+                    shape(&p("ple_key"), &key, hc_dim, cfg.n_embd)?;
+                    shape(&p("ple_value"), &value, cfg.n_embd, cfg.n_embd)?;
+                    Some(PleWeights {
+                        key,
+                        value,
+                        norm_key: flat(&p("ple_norm_key.weight"), hc_dim)?,
+                        norm_query: flat(&p("ple_norm_query.weight"), hc_dim)?,
+                        norm_conv: flat(&p("ple_norm_conv.weight"), hc_dim)?,
+                        conv: flat(&p("ple_conv1d.weight"), hc_dim * pc.conv_kernel)?,
+                    })
+                }
+                _ => None,
+            };
+            let (hc_attn, hc_ffn) =
+                if qwen4 { (Some(load_hc(&p("hc_attn"), true)?), Some(load_hc(&p("hc_ffn"), true)?)) } else { (None, None) };
             let lw = LayerWeights {
-                attn_norm: vec(&p("attn_norm.weight"))?,
+                hc_attn,
+                hc_ffn,
+                qsa,
+                ple,
+                attn_norm: if qwen4 { Vec::new() } else { vec(&p("attn_norm.weight"))? },
                 wo,
                 bq: opt_vec(&p("attn_q.bias"))?,
                 bk: opt_vec(&p("attn_k.bias"))?,
@@ -287,6 +474,7 @@ impl Model {
                 delta,
                 ffn_norm: match opt_vec(&p("ffn_norm.weight"))? {
                     Some(v) => v,
+                    None if qwen4 => Vec::new(),
                     None => vec(&p("post_attention_norm.weight"))?,
                 },
                 ffn,
@@ -318,7 +506,7 @@ impl Model {
         if output.cols != cfg.n_embd || output.rows < cfg.n_vocab {
             bail!(Format, "output matrix {}x{} does not cover vocabulary {} x {}", output.rows, output.cols, cfg.n_vocab, cfg.n_embd);
         }
-        Ok(Model { cfg, token_embd, output_norm, output, rope_factors, layers, gguf })
+        Ok(Model { cfg, token_embd, output_norm, hc_head, ple_table, ple_scale, output, rope_factors, layers, gguf })
     }
 
     /// Layer streaming: ask the OS to start reading layer `il` from flash
@@ -369,6 +557,7 @@ impl Model {
         if !std::ptr::eq(self.output.data().as_ptr(), self.token_embd.data().as_ptr()) {
             n += self.output.size_bytes();
         }
+        n += self.ple_table.as_ref().map_or(0, |t| t.size_bytes());
         for l in &self.layers {
             for w in l.all_weights() {
                 n += w.size_bytes();

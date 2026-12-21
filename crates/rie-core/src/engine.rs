@@ -375,13 +375,15 @@ impl Engine {
                 }
             }
         }
-        // Recurrent DeltaNet state cannot roll back cleanly on partial prefix mismatch.
-        if self.model.cfg.delta.is_some() && common < self.cached.len() {
+        // Recurrent DeltaNet state cannot roll back: on any prefix mismatch start over.
+        let recurrent = self.model.cfg.delta.is_some();
+        if recurrent && common < self.cached.len() {
             common = 0;
         }
-        // We need logits for the last token, so always re-evaluate at least one token.
+        // We need logits for the last token, so always re-evaluate at least one token. A
+        // recurrent state already contains that token, so it is rebuilt from the start.
         if common == tokens.len() {
-            common -= 1;
+            common = if recurrent { 0 } else { common - 1 };
         }
         self.cached.truncate(common);
         let nb = self.backend.max_batch();
@@ -498,8 +500,11 @@ impl Engine {
         let mut toks = self.cached[..keep].to_vec();
         toks.extend_from_slice(&self.cached[keep + discard..]);
         // Positions after `keep` change, so their K/V (with RoPE baked in) must be recomputed;
-        // the shared prefix up to `keep` is reused.
-        self.cached.truncate(keep);
+        // the shared prefix up to `keep` is reused. A recurrent state has seen the discarded
+        // tokens, so there eval_tokens finds the mismatch and starts over.
+        if self.model.cfg.delta.is_none() {
+            self.cached.truncate(keep);
+        }
         self.eval_tokens(&toks)?;
         Ok(true)
     }

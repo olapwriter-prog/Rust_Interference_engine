@@ -1,11 +1,11 @@
 //! CPU backend: batched transformer forward pass with an f16, Q8_0 or TurboQuant-4 KV cache.
 
-use super::{Activation, Backend, DeltaLayerWeights, DenseFfn, Ffn, Model, MoeFfn};
+use super::{Activation, Backend, DeltaLayerWeights, DenseFfn, Ffn, HcWeights, Model, MoeFfn, PleWeights, QsaWeights};
 use crate::error::{bail, Result};
 use crate::kernels::matmul::{formats_for, matmul, matmul_multi, MatmulJob, QuantActs, SyncPtr};
 use crate::kernels::{axpy_f16, dot_f16_f32, dot_f32, f32_to_f16_slice, fp16_to_f32, vec_dot, ActRow};
 use crate::lora::{ExpertLora, LayerLora, LoraAdapter, LoraPair};
-use crate::model::config::DeltaConfig;
+use crate::model::config::{DeltaConfig, DeltaVariant};
 use crate::ops::{gelu_tanh, rmsnorm, rmsnorm_inplace, silu, Rope};
 use crate::quant::{quantize_row_q8_0, BlockQ8_0, GgmlType, QK};
 use crate::threadpool::ThreadPool;
@@ -74,6 +74,24 @@ struct DeltaState {
     ssm_state: Vec<f32>,
 }
 
+/// QSA indexer cache of one layer (Qwen4): raw indexer keys by position, and the pooled,
+/// normalized and rotated key of every completed block.
+struct QsaCache {
+    k_raw: Vec<f32>,
+    pooled: Vec<f32>,
+}
+
+/// Scratch buffers for hyper-connection mixers (Qwen4).
+#[derive(Default)]
+struct HcScratch {
+    /// normalized streams `[n × n_hc × n_embd]`
+    xn: Vec<f32>,
+    lo: Vec<f32>,
+    gate: Vec<f32>,
+    /// per-stream weights of the block output `[n × n_hc]`
+    inj: Vec<f32>,
+}
+
 pub struct CpuBackend {
     model: Arc<Model>,
     pool: Arc<ThreadPool>,
@@ -109,6 +127,13 @@ pub struct CpuBackend {
     lora: Option<Arc<LoraAdapter>>,
     /// per-layer feed-forward inputs, recorded for calibration (see [`CpuBackend::capture_ffn_inputs`])
     ffn_capture: Option<Vec<Vec<f32>>>,
+    /// Qwen4: token ids by position (the PLE hash reads each token's predecessors)
+    tok_hist: Vec<u32>,
+    /// Qwen4: PLE conv history, `(kernel - 1) * ngram` rows of `n_hc * n_embd` values
+    ple_conv: Vec<f32>,
+    /// Qwen4: QSA indexer caches, per layer
+    qsa_cache: Vec<Option<QsaCache>>,
+    hc: HcScratch,
 }
 
 /// Scratch buffers for mixture-of-experts layers.
@@ -198,7 +223,33 @@ impl CpuBackend {
             })
             .collect();
         let q_alloc = max_batch * c.q_dim() * if c.attn_output_gate { 2 } else { 1 };
-        let rope_global = Rope::new(c.rope_dim, c.rope_neox, c.rope_base, c.rope_freq_scale, model.rope_factors.as_deref());
+        // hyper-connections keep n_hc residual streams per token
+        let n_hc = c.hc.as_ref().map_or(1, |h| h.n);
+        let hc = match &c.hc {
+            Some(h) => HcScratch {
+                xn: vec![0.0; max_batch * h.n * c.n_embd],
+                lo: vec![0.0; max_batch * h.low_rank],
+                gate: vec![0.0; max_batch * h.n * c.n_embd],
+                inj: vec![0.0; max_batch * h.n],
+            },
+            None => HcScratch::default(),
+        };
+        let qsa_cache = (0..c.n_layer)
+            .map(|il| match &c.qsa {
+                Some(q) if q.layers[il] => {
+                    Some(QsaCache { k_raw: vec![0.0; n_ctx * q.head_dim], pooled: vec![0.0; (n_ctx / q.kpool + 1) * q.head_dim] })
+                }
+                _ => None,
+            })
+            .collect();
+        let ple_conv = match &c.ple {
+            Some(p) => vec![0.0; (p.conv_kernel - 1) * p.ngram * n_hc * c.n_embd],
+            None => Vec::new(),
+        };
+        let mut rope_global = Rope::new(c.rope_dim, c.rope_neox, c.rope_base, c.rope_freq_scale, model.rope_factors.as_deref());
+        if let Some(sec) = c.rope_sections {
+            rope_global.set_imrope_sections(sec);
+        }
         let rope_swa = c.rope_base_swa.map(|b| Rope::new(c.rope_dim, c.rope_neox, b, 1.0, None));
         let half = c.rope_dim / 2;
         let nt = pool.n_threads();
@@ -213,7 +264,7 @@ impl CpuBackend {
             .max()
             .unwrap_or(c.n_ff);
         CpuBackend {
-            x: vec![0.0; max_batch * c.n_embd],
+            x: vec![0.0; max_batch * c.n_embd * n_hc],
             xn: vec![0.0; max_batch * c.n_embd],
             q: vec![0.0; q_alloc],
             q_gate: vec![0.0; if c.attn_output_gate { max_batch * c.q_dim() } else { 0 }],
@@ -239,6 +290,10 @@ impl CpuBackend {
             stream: false,
             lora: None,
             ffn_capture: None,
+            tok_hist: if c.ple.is_some() { vec![0; n_ctx] } else { Vec::new() },
+            ple_conv,
+            qsa_cache,
+            hc,
             model,
             pool,
             n_ctx,
@@ -252,10 +307,16 @@ impl CpuBackend {
 
     pub fn set_lora(&mut self, lora: Option<Arc<LoraAdapter>>) {
         self.lora = lora;
+        self.reset_recurrent();
+    }
+
+    /// Clear the recurrent DeltaNet states and the PLE conv history (a new sequence).
+    fn reset_recurrent(&mut self) {
         for d in self.delta_cache.iter_mut().flatten() {
             d.conv_buf.fill(0.0);
             d.ssm_state.fill(0.0);
         }
+        self.ple_conv.fill(0.0);
     }
 
     /// Bytes used by the KV cache.
@@ -290,6 +351,9 @@ impl CpuBackend {
     }
 
     fn forward_impl(&mut self, tokens: &[u32], pos0: usize, all_logits: bool, logits: &mut [f32]) -> Result<()> {
+        if self.model.cfg.hc.is_some() {
+            return self.forward_hc(tokens, pos0, all_logits, logits);
+        }
         let model = self.model.clone();
         let c = &model.cfg;
         let pool = &*self.pool.clone();
@@ -303,7 +367,7 @@ impl CpuBackend {
         if pos0 + n > self.n_ctx {
             bail!(Runtime, "context window full ({} tokens)", self.n_ctx);
         }
-        let (e, qd, kvd, hd) = (c.n_embd, c.q_dim(), c.kv_dim(), c.head_dim);
+        let e = c.n_embd;
         let half = c.rope_dim / 2;
 
         // Token embeddings.
@@ -327,13 +391,9 @@ impl CpuBackend {
         }
 
         if pos0 == 0 {
-            for ds in self.delta_cache.iter_mut().flatten() {
-                ds.conv_buf.fill(0.0);
-                ds.ssm_state.fill(0.0);
-            }
+            self.reset_recurrent();
         }
         for (il, lw) in model.layers.iter().enumerate() {
-            let swa = c.is_swa(il);
             if self.stream {
                 if c.n_expert > 0 {
                     // TokenWing 2-layer lookahead: predict top-k experts for il+1 and il+2
@@ -354,7 +414,8 @@ impl CpuBackend {
                     model.advise_layer(il - 1, true);
                 }
             }
-            let lora_ref = self.lora.as_deref();
+            let lora_arc = self.lora.clone();
+            let lora_ref = lora_arc.as_deref();
             let layer_lora = lora_ref.and_then(|la| la.layers.get(il));
             // ---- attention / DeltaNet block ----
             par_rmsnorm(pool, &mut self.xn, &self.x, &lw.attn_norm, n, e, c.rms_eps);
@@ -375,151 +436,7 @@ impl CpuBackend {
                     layer_lora,
                 );
             } else {
-                let q_proj_rows = if c.attn_output_gate { 2 * qd } else { qd };
-                self.acts.prepare(pool, &self.xn, n, e, &formats_for(&[&lw.wq, &lw.wk, &lw.wv]));
-                matmul_multi(
-                    pool,
-                    &self.acts,
-                    &mut [
-                        MatmulJob { w: &lw.wq, out: &mut self.q[..n * q_proj_rows], ld: q_proj_rows },
-                        MatmulJob { w: &lw.wk, out: &mut self.k[..n * kvd], ld: kvd },
-                        MatmulJob { w: &lw.wv, out: &mut self.v[..n * kvd], ld: kvd },
-                    ],
-                );
-                for t in 0..n {
-                    if let Some(b) = &lw.bq {
-                        add_inplace(&mut self.q[t * q_proj_rows..(t + 1) * q_proj_rows], b);
-                    }
-                    if let Some(b) = &lw.bk {
-                        add_inplace(&mut self.k[t * kvd..(t + 1) * kvd], b);
-                    }
-                    if let Some(b) = &lw.bv {
-                        add_inplace(&mut self.v[t * kvd..(t + 1) * kvd], b);
-                    }
-                }
-                if let (Some(la), Some(ll)) = (lora_ref, layer_lora) {
-                    la.apply(ll.attn_q.as_ref(), &self.xn[..n * e], n, &mut self.q[..n * q_proj_rows]);
-                    la.apply(ll.attn_k.as_ref(), &self.xn[..n * e], n, &mut self.k[..n * kvd]);
-                    la.apply(ll.attn_v.as_ref(), &self.xn[..n * e], n, &mut self.v[..n * kvd]);
-                }
-                if c.attn_output_gate {
-                    // Unpack interleaved [q_head | gate_head] per head in place.
-                    for t in 0..n {
-                        for h in 0..c.n_head {
-                            let src = t * q_proj_rows + h * 2 * hd;
-                            let dst = t * qd + h * hd;
-                            self.q_gate[dst..dst + hd].copy_from_slice(&self.q[src + hd..src + 2 * hd]);
-                            self.q.copy_within(src..src + hd, dst);
-                        }
-                    }
-                }
-                let (rope, cos, sin) = match (&self.rope_swa, swa) {
-                    (Some(r), true) => (r, &self.cos_swa, &self.sin_swa),
-                    _ => (&self.rope_global, &self.cos, &self.sin),
-                };
-                for t in 0..n {
-                    let (ct, st) = (&cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half]);
-                    for h in 0..c.n_head {
-                        let qh = &mut self.q[t * qd + h * hd..t * qd + (h + 1) * hd];
-                        if let Some(w) = &lw.q_norm {
-                            rmsnorm_inplace(qh, w, c.rms_eps);
-                        }
-                        rope.apply(qh, ct, st);
-                        qh.iter_mut().for_each(|v| *v *= c.attn_scale);
-                    }
-                    for h in 0..c.n_head_kv {
-                        let kh = &mut self.k[t * kvd + h * hd..t * kvd + (h + 1) * hd];
-                        if let Some(w) = &lw.k_norm {
-                            rmsnorm_inplace(kh, w, c.rms_eps);
-                        }
-                        rope.apply(kh, ct, st);
-                    }
-                }
-                // Append K/V to the cache.
-                let lc = &mut self.cache[il];
-                let turbo = matches!(lc.ty, KvType::Turbo4 | KvType::Turbo4Kv);
-                let mut scratch = vec![0.0f32; if turbo { hd } else { 0 }];
-                let mut centered = scratch.clone();
-                if turbo && !lc.mu_set {
-                    // fix the centering vectors once, from the first batch this cache sees
-                    let nkv = c.n_head_kv;
-                    for h in 0..nkv {
-                        for d in 0..hd {
-                            let (mut sk, mut sv) = (0.0f32, 0.0f32);
-                            for t in 0..n {
-                                sk += self.k[t * kvd + h * hd + d];
-                                sv += self.v[t * kvd + h * hd + d];
-                            }
-                            lc.mu[h * hd + d] = sk / n as f32;
-                            lc.mu[(nkv + h) * hd + d] = sv / n as f32;
-                        }
-                    }
-                    lc.mu_set = true;
-                }
-                for t in 0..n {
-                    let slot = (pos0 + t) % lc.slots;
-                    for h in 0..c.n_head_kv {
-                        let ks = &self.k[t * kvd + h * hd..t * kvd + (h + 1) * hd];
-                        let vs = &self.v[t * kvd + h * hd..t * kvd + (h + 1) * hd];
-                        let row = h * lc.slots + slot;
-                        match lc.ty {
-                            KvType::F16 => {
-                                let dst = row * hd;
-                                f32_to_f16_slice(ks, &mut lc.k[dst..dst + hd]);
-                                f32_to_f16_slice(vs, &mut lc.v[dst..dst + hd]);
-                            }
-                            KvType::Q8_0 => {
-                                let rb = GgmlType::Q8_0.row_bytes(hd);
-                                store_q8_0(ks, &mut lc.kq[row * rb..(row + 1) * rb]);
-                                store_q8_0(vs, &mut lc.vq[row * rb..(row + 1) * rb]);
-                            }
-                            KvType::Turbo4 | KvType::Turbo4Kv => {
-                                let rb = crate::turbo::row_bytes_4(hd);
-                                let rot = lc.rot.as_ref().expect("turbo rotation");
-                                let nkv = c.n_head_kv;
-                                if lc.ty == KvType::Turbo4 {
-                                    let rbk = GgmlType::Q8_0.row_bytes(hd);
-                                    store_q8_0(ks, &mut lc.kq[row * rbk..(row + 1) * rbk]);
-                                } else {
-                                    for ((o, x), m) in centered.iter_mut().zip(ks).zip(&lc.mu[h * hd..(h + 1) * hd]) {
-                                        *o = x - m;
-                                    }
-                                    crate::turbo::quantize_4(rot, &centered, &mut scratch, &mut lc.kq[row * rb..(row + 1) * rb]);
-                                }
-                                for ((o, x), m) in centered.iter_mut().zip(vs).zip(&lc.mu[(nkv + h) * hd..(nkv + h + 1) * hd]) {
-                                    *o = x - m;
-                                }
-                                crate::turbo::quantize_4(rot, &centered, &mut scratch, &mut lc.vq[row * rb..(row + 1) * rb]);
-                            }
-                        }
-                    }
-                }
-                let window = if swa { c.swa_window } else { 0 };
-                attention(
-                    pool,
-                    c.n_head,
-                    c.n_head_kv,
-                    hd,
-                    n,
-                    pos0,
-                    window,
-                    c.attn_softcap,
-                    &self.q,
-                    &self.cache[il],
-                    &mut self.att,
-                    &mut self.scores,
-                    self.n_ctx,
-                );
-                if c.attn_output_gate {
-                    for (a, &g) in self.att[..n * qd].iter_mut().zip(&self.q_gate[..n * qd]) {
-                        *a *= 1.0 / (1.0 + (-g).exp());
-                    }
-                }
-                self.acts.prepare(pool, &self.att, n, qd, &formats_for(&[&lw.wo]));
-                matmul(pool, &self.acts, &lw.wo, &mut self.o[..n * e]);
-                if let (Some(la), Some(ll)) = (lora_ref, layer_lora) {
-                    la.apply(ll.attn_output.as_ref(), &self.att[..n * qd], n, &mut self.o[..n * e]);
-                }
+                self.full_attention(il, n, pos0, None);
             }
             if let Some(w) = &lw.post_attn_norm {
                 for t in 0..n {
@@ -597,6 +514,502 @@ impl CpuBackend {
             logits[..m * nv].iter_mut().for_each(|v| *v = cap * (*v / cap).tanh());
         }
         Ok(())
+    }
+    /// Forward pass of a hyper-connection model (Qwen4, llama.cpp `qwen4exp`): `x` holds
+    /// `n_hc` residual streams per token; a mixer before every block replaces the layer
+    /// norm, and the final mixer replaces the output norm.
+    fn forward_hc(&mut self, tokens: &[u32], pos0: usize, all_logits: bool, logits: &mut [f32]) -> Result<()> {
+        let model = self.model.clone();
+        let c = &model.cfg;
+        let pool = &*self.pool.clone();
+        let n = tokens.len();
+        if n == 0 {
+            bail!(Runtime, "empty batch");
+        }
+        if n > self.max_batch {
+            bail!(Runtime, "batch of {n} tokens exceeds max batch {}", self.max_batch);
+        }
+        if pos0 + n > self.n_ctx {
+            bail!(Runtime, "context window full ({} tokens)", self.n_ctx);
+        }
+        let hcfg = c.hc.as_ref().expect("hyper-connection config");
+        let (e, nh) = (c.n_embd, hcfg.n);
+        let hd_all = nh * e;
+        let half = c.rope_dim / 2;
+
+        // Every stream starts as a copy of the token embedding.
+        for (t, &tok) in tokens.iter().enumerate() {
+            if tok as usize >= model.token_embd.rows {
+                bail!(Runtime, "token id {tok} out of range");
+            }
+            let row = &mut self.xn[t * e..(t + 1) * e];
+            model.token_embd.dequant_row(tok as usize, row);
+            for st in 0..nh {
+                let dst = t * hd_all + st * e;
+                self.x[dst..dst + e].copy_from_slice(&self.xn[t * e..(t + 1) * e]);
+            }
+        }
+        for t in 0..n {
+            self.rope_global.table(pos0 + t, &mut self.cos[t * half..(t + 1) * half], &mut self.sin[t * half..(t + 1) * half]);
+        }
+        if pos0 == 0 {
+            self.reset_recurrent();
+        }
+        if !self.tok_hist.is_empty() {
+            self.tok_hist[pos0..pos0 + n].copy_from_slice(tokens);
+        }
+
+        for (il, lw) in model.layers.iter().enumerate() {
+            if self.stream {
+                model.advise_layer(il + 1, false);
+                if il > 0 {
+                    model.advise_layer(il - 1, true);
+                }
+            }
+            let lora_ref = self.lora.clone();
+            let layer_lora = lora_ref.as_deref().and_then(|la| la.layers.get(il));
+            if let Some(pw) = &lw.ple {
+                self.ple_block(pw, n, pos0);
+            }
+
+            // ---- token mixer: DeltaNet or (QSA) gated attention ----
+            let hm = lw.hc_attn.as_ref().expect("hc_attn");
+            hc_mix(pool, &mut self.acts, hm, &self.x[..n * hd_all], n, nh, e, c.rms_eps, &mut self.hc, &mut self.xn[..n * e]);
+            if let Some(dl) = &lw.delta {
+                let dc = c.delta.as_ref().expect("delta config");
+                let ds = self.delta_cache[il].as_mut().expect("delta state");
+                delta_forward(
+                    pool,
+                    &mut self.acts,
+                    dl,
+                    dc,
+                    ds,
+                    &self.xn[..n * e],
+                    n,
+                    c.rms_eps,
+                    &mut self.o[..n * e],
+                    lora_ref.as_deref(),
+                    layer_lora,
+                );
+            } else {
+                let sel = match &lw.qsa {
+                    Some(qw) => self.qsa_select(il, qw, n, pos0),
+                    None => None,
+                };
+                self.full_attention(il, n, pos0, sel.as_deref());
+            }
+            hc_combine(&mut self.x[..n * hd_all], &self.o[..n * e], &self.hc.inj[..n * nh], n, nh, e);
+
+            // ---- feed-forward ----
+            let hm = lw.hc_ffn.as_ref().expect("hc_ffn");
+            hc_mix(pool, &mut self.acts, hm, &self.x[..n * hd_all], n, nh, e, c.rms_eps, &mut self.hc, &mut self.xn[..n * e]);
+            if let Some(cap) = &mut self.ffn_capture {
+                cap[il].extend_from_slice(&self.xn[..n * e]);
+            }
+            match &lw.ffn {
+                Ffn::Dense(d) => dense_ffn_triples(
+                    pool,
+                    &mut self.acts,
+                    d,
+                    &self.xn[..n * e],
+                    n,
+                    c.act,
+                    &mut self.gate,
+                    &mut self.up,
+                    &mut self.o[..n * e],
+                    lora_ref.as_deref(),
+                    layer_lora.and_then(|ll| ll.ffn_gate.as_ref()),
+                    layer_lora.and_then(|ll| ll.ffn_up.as_ref()),
+                    layer_lora.and_then(|ll| ll.ffn_down.as_ref()),
+                ),
+                Ffn::Moe(m) => moe_ffn(
+                    pool,
+                    &mut self.acts,
+                    m,
+                    &self.xn[..n * e],
+                    n,
+                    c.act,
+                    &mut self.moe,
+                    &mut self.gate,
+                    &mut self.up,
+                    &mut self.o[..n * e],
+                    lora_ref.as_deref(),
+                    layer_lora,
+                ),
+            }
+            hc_combine(&mut self.x[..n * hd_all], &self.o[..n * e], &self.hc.inj[..n * nh], n, nh, e);
+        }
+        if self.stream {
+            model.advise_layer(model.layers.len() - 1, true);
+            model.advise_layer(0, false);
+        }
+
+        // ---- output head: the final mixer is the output norm ----
+        let first = if all_logits { 0 } else { n - 1 };
+        let m = n - first;
+        let head = model.hc_head.as_ref().expect("output_hc");
+        hc_mix(pool, &mut self.acts, head, &self.x[first * hd_all..n * hd_all], m, nh, e, c.rms_eps, &mut self.hc, &mut self.xn[..m * e]);
+        let nv = c.n_vocab;
+        if logits.len() < m * nv {
+            bail!(Runtime, "logits buffer too small");
+        }
+        self.hidden_rows = m;
+        self.acts.prepare(pool, &self.xn, m, e, &formats_for(&[&model.output]));
+        let out_w = if model.output.rows > nv { model.output.slice_rows(0, nv) } else { model.output.clone() };
+        matmul(pool, &self.acts, &out_w, &mut logits[..m * nv]);
+        Ok(())
+    }
+
+    /// PLE n-gram hash embedding (Qwen4), added to every residual stream before the
+    /// layer's token mixer:
+    /// `x += g ⊙ v + silu(conv(norm(g ⊙ v)))` with `g = sigmoid(signed_sqrt(norm(key)·norm(x)))`.
+    fn ple_block(&mut self, pw: &PleWeights, n: usize, pos0: usize) {
+        let model = self.model.clone();
+        let c = &model.cfg;
+        let pool = &*self.pool.clone();
+        let pc = c.ple.as_ref().expect("ple config");
+        let table = model.ple_table.as_ref().expect("ple table");
+        let (e, nh) = (c.n_embd, c.hc.as_ref().map_or(1, |h| h.n));
+        let hd_all = nh * e;
+        let eps = c.rms_eps;
+
+        // gather the hashed rows, head after head
+        let mut emb = vec![0.0f32; n * e];
+        let mut rows = Vec::with_capacity(pc.n_heads);
+        for t in 0..n {
+            let p = pos0 + t;
+            let start = (p + 1).saturating_sub(pc.ngram);
+            pc.rows(&self.tok_hist[start..=p], &mut rows);
+            for (h, &r) in rows.iter().enumerate() {
+                let dst = &mut emb[t * e + h * pc.head_dim..t * e + (h + 1) * pc.head_dim];
+                table.dequant_row(r as usize, dst);
+                if model.ple_scale != 1.0 {
+                    dst.iter_mut().for_each(|v| *v *= model.ple_scale);
+                }
+            }
+        }
+        let mut key = vec![0.0f32; n * hd_all];
+        let mut value = vec![0.0f32; n * e];
+        self.acts.prepare(pool, &emb, n, e, &formats_for(&[&pw.key, &pw.value]));
+        matmul_multi(
+            pool,
+            &self.acts,
+            &mut [MatmulJob { w: &pw.key, out: &mut key, ld: hd_all }, MatmulJob { w: &pw.value, out: &mut value, ld: e }],
+        );
+
+        let rms_scale = |x: &[f32]| 1.0 / (dot_f32(x, x) / x.len() as f32 + eps).sqrt();
+        let inv_sqrt_e = 1.0 / (e as f32).sqrt();
+        // gated value per stream and its normalized copy (the conv input)
+        let mut gated = vec![0.0f32; n * hd_all];
+        let mut normed = vec![0.0f32; n * hd_all];
+        for t in 0..n {
+            let v = &value[t * e..(t + 1) * e];
+            for st in 0..nh {
+                let o = t * hd_all + st * e;
+                let (k, x) = (&key[o..o + e], &self.x[o..o + e]);
+                let (wk, wq) = (&pw.norm_key[st * e..(st + 1) * e], &pw.norm_query[st * e..(st + 1) * e]);
+                let (sk, sx) = (rms_scale(k), rms_scale(x));
+                let mut dot = 0.0f32;
+                for i in 0..e {
+                    dot += (k[i] * sk * wk[i]) * (x[i] * sx * wq[i]);
+                }
+                let s = dot * inv_sqrt_e;
+                let mag = s.abs().max(1e-6).sqrt();
+                let signed = if s > 0.0 {
+                    mag
+                } else if s < 0.0 {
+                    -mag
+                } else {
+                    0.0
+                };
+                let g = 1.0 / (1.0 + (-signed).exp());
+                let gs = &mut gated[o..o + e];
+                for i in 0..e {
+                    gs[i] = v[i] * g;
+                }
+                let sg = rms_scale(gs);
+                let wc = &pw.norm_conv[st * e..(st + 1) * e];
+                for i in 0..e {
+                    normed[o + i] = gs[i] * sg * wc[i];
+                }
+            }
+        }
+
+        // depthwise causal conv over time, dilated by the n-gram size, after the history
+        let (kern, dil) = (pc.conv_kernel, pc.ngram);
+        let hist = (kern - 1) * dil;
+        let mut padded = Vec::with_capacity((hist + n) * hd_all);
+        padded.extend_from_slice(&self.ple_conv);
+        padded.extend_from_slice(&normed);
+        for t in 0..n {
+            for ch in 0..hd_all {
+                let w = &pw.conv[ch * kern..(ch + 1) * kern];
+                let mut acc = 0.0f32;
+                for (k, wk) in w.iter().enumerate() {
+                    acc += wk * padded[(t + k * dil) * hd_all + ch];
+                }
+                let o = t * hd_all + ch;
+                self.x[o] += gated[o] + silu(acc);
+            }
+        }
+        if hist > 0 {
+            let total = hist + n;
+            self.ple_conv.copy_from_slice(&padded[(total - hist) * hd_all..total * hd_all]);
+        }
+    }
+
+    /// QSA selection for full-attention layer `il` (Qwen4). Stores this batch's indexer keys,
+    /// pools every block the batch completes, and returns for each token the positions it
+    /// attends to: the best-scoring `top_k / kpool` complete blocks plus its own unfinished
+    /// block. `None` when every token can see all its blocks (exactly dense attention).
+    fn qsa_select(&mut self, il: usize, qw: &QsaWeights, n: usize, pos0: usize) -> Option<Vec<Vec<u32>>> {
+        let model = self.model.clone();
+        let c = &model.cfg;
+        let pool = &*self.pool.clone();
+        let qc = c.qsa.as_ref().expect("qsa config");
+        let (e, dim, kp, nqh) = (c.n_embd, qc.head_dim, qc.kpool, qc.n_head);
+        let half = c.rope_dim / 2;
+        let eps = c.rms_eps;
+
+        let mut k_raw = vec![0.0f32; n * dim];
+        let mut q = vec![0.0f32; n * nqh * dim];
+        self.acts.prepare(pool, &self.xn, n, e, &formats_for(&[&qw.k_proj, &qw.q_proj]));
+        matmul_multi(
+            pool,
+            &self.acts,
+            &mut [MatmulJob { w: &qw.k_proj, out: &mut k_raw, ld: dim }, MatmulJob { w: &qw.q_proj, out: &mut q, ld: nqh * dim }],
+        );
+        let cache = self.qsa_cache[il].as_mut().expect("qsa cache");
+        cache.k_raw[pos0 * dim..(pos0 + n) * dim].copy_from_slice(&k_raw);
+        // pool the blocks completed in this batch: mean of the raw keys, RMS norm, then RoPE
+        // at the position of the block's first token
+        let (mut cos, mut sin) = (vec![0.0f32; half], vec![0.0f32; half]);
+        for p in pos0..pos0 + n {
+            if (p + 1) % kp != 0 {
+                continue;
+            }
+            let b = p / kp;
+            let mut mean = vec![0.0f32; dim];
+            for j in b * kp..(b + 1) * kp {
+                mean.iter_mut().zip(&cache.k_raw[j * dim..(j + 1) * dim]).for_each(|(m, v)| *m += v);
+            }
+            mean.iter_mut().for_each(|m| *m /= kp as f32);
+            rmsnorm_inplace(&mut mean, &qw.k_norm, eps);
+            self.rope_global.table(b * kp, &mut cos, &mut sin);
+            self.rope_global.apply(&mut mean, &cos, &sin);
+            cache.pooled[b * dim..(b + 1) * dim].copy_from_slice(&mean);
+        }
+        let budget = qc.max_blocks();
+        if (pos0 + n) / kp <= budget {
+            return None;
+        }
+        // indexer queries: per-head RMS norm and RoPE at the token's position
+        for t in 0..n {
+            let (ct, st) = (&self.cos[t * half..(t + 1) * half], &self.sin[t * half..(t + 1) * half]);
+            for h in 0..nqh {
+                let qh = &mut q[(t * nqh + h) * dim..(t * nqh + h + 1) * dim];
+                rmsnorm_inplace(qh, &qw.q_norm, eps);
+                self.rope_global.apply(qh, ct, st);
+            }
+        }
+        let pooled = &cache.pooled;
+        let scale = 1.0 / (dim as f32).sqrt();
+        let mut out: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let op = SyncPtr(out.as_mut_ptr());
+        let op = &op;
+        let q = &q;
+        pool.for_each(n, 1, |t, _| {
+            let p = pos0 + t;
+            let n_vis = (p + 1) / kp;
+            // SAFETY: each task writes only its own token's list
+            let list = unsafe { &mut *op.0.add(t) };
+            if n_vis <= budget {
+                *list = (0..=p as u32).collect();
+                return;
+            }
+            // score = sum over heads of relu(q_h · pooled_b), scaled by 1/sqrt(dim)
+            let mut scored: Vec<(f32, usize)> = (0..n_vis)
+                .map(|b| {
+                    let kb = &pooled[b * dim..(b + 1) * dim];
+                    let s: f32 = (0..nqh).map(|h| dot_f32(&q[(t * nqh + h) * dim..(t * nqh + h + 1) * dim], kb).max(0.0)).sum();
+                    (s * scale, b)
+                })
+                .collect();
+            // best first; ties go to the earlier block
+            scored.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+            let mut blocks: Vec<usize> = scored[..budget].iter().map(|&(_, b)| b).collect();
+            blocks.sort_unstable();
+            let mut l = Vec::with_capacity(budget * kp + kp);
+            for b in blocks {
+                l.extend((b * kp) as u32..((b + 1) * kp) as u32);
+            }
+            l.extend((n_vis * kp) as u32..=p as u32);
+            *list = l;
+        });
+        Some(out)
+    }
+
+    /// Full (optionally sliding-window or QSA-selected) attention block of layer `il`: reads
+    /// the block input from `self.xn`, appends K/V to the cache and writes the output
+    /// projection into `self.o`. `sel` lists, per token, the positions it attends to (QSA);
+    /// `None` is causal attention over every earlier position.
+    fn full_attention(&mut self, il: usize, n: usize, pos0: usize, sel: Option<&[Vec<u32>]>) {
+        let model = self.model.clone();
+        let c = &model.cfg;
+        let lw = &model.layers[il];
+        let pool = &*self.pool.clone();
+        let lora = self.lora.clone();
+        let lora_ref = lora.as_deref();
+        let layer_lora = lora_ref.and_then(|la| la.layers.get(il));
+        let swa = c.is_swa(il);
+        let (e, qd, kvd, hd) = (c.n_embd, c.q_dim(), c.kv_dim(), c.head_dim);
+        let half = c.rope_dim / 2;
+        let q_proj_rows = if c.attn_output_gate { 2 * qd } else { qd };
+        self.acts.prepare(pool, &self.xn, n, e, &formats_for(&[&lw.wq, &lw.wk, &lw.wv]));
+        matmul_multi(
+            pool,
+            &self.acts,
+            &mut [
+                MatmulJob { w: &lw.wq, out: &mut self.q[..n * q_proj_rows], ld: q_proj_rows },
+                MatmulJob { w: &lw.wk, out: &mut self.k[..n * kvd], ld: kvd },
+                MatmulJob { w: &lw.wv, out: &mut self.v[..n * kvd], ld: kvd },
+            ],
+        );
+        for t in 0..n {
+            if let Some(b) = &lw.bq {
+                add_inplace(&mut self.q[t * q_proj_rows..(t + 1) * q_proj_rows], b);
+            }
+            if let Some(b) = &lw.bk {
+                add_inplace(&mut self.k[t * kvd..(t + 1) * kvd], b);
+            }
+            if let Some(b) = &lw.bv {
+                add_inplace(&mut self.v[t * kvd..(t + 1) * kvd], b);
+            }
+        }
+        if let (Some(la), Some(ll)) = (lora_ref, layer_lora) {
+            la.apply(ll.attn_q.as_ref(), &self.xn[..n * e], n, &mut self.q[..n * q_proj_rows]);
+            la.apply(ll.attn_k.as_ref(), &self.xn[..n * e], n, &mut self.k[..n * kvd]);
+            la.apply(ll.attn_v.as_ref(), &self.xn[..n * e], n, &mut self.v[..n * kvd]);
+        }
+        if c.attn_output_gate {
+            // Unpack interleaved [q_head | gate_head] per head in place.
+            for t in 0..n {
+                for h in 0..c.n_head {
+                    let src = t * q_proj_rows + h * 2 * hd;
+                    let dst = t * qd + h * hd;
+                    self.q_gate[dst..dst + hd].copy_from_slice(&self.q[src + hd..src + 2 * hd]);
+                    self.q.copy_within(src..src + hd, dst);
+                }
+            }
+        }
+        let (rope, cos, sin) = match (&self.rope_swa, swa) {
+            (Some(r), true) => (r, &self.cos_swa, &self.sin_swa),
+            _ => (&self.rope_global, &self.cos, &self.sin),
+        };
+        for t in 0..n {
+            let (ct, st) = (&cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half]);
+            for h in 0..c.n_head {
+                let qh = &mut self.q[t * qd + h * hd..t * qd + (h + 1) * hd];
+                if let Some(w) = &lw.q_norm {
+                    rmsnorm_inplace(qh, w, c.rms_eps);
+                }
+                rope.apply(qh, ct, st);
+                qh.iter_mut().for_each(|v| *v *= c.attn_scale);
+            }
+            for h in 0..c.n_head_kv {
+                let kh = &mut self.k[t * kvd + h * hd..t * kvd + (h + 1) * hd];
+                if let Some(w) = &lw.k_norm {
+                    rmsnorm_inplace(kh, w, c.rms_eps);
+                }
+                rope.apply(kh, ct, st);
+            }
+        }
+        // Append K/V to the cache.
+        let lc = &mut self.cache[il];
+        let turbo = matches!(lc.ty, KvType::Turbo4 | KvType::Turbo4Kv);
+        let mut scratch = vec![0.0f32; if turbo { hd } else { 0 }];
+        let mut centered = scratch.clone();
+        if turbo && !lc.mu_set {
+            // fix the centering vectors once, from the first batch this cache sees
+            let nkv = c.n_head_kv;
+            for h in 0..nkv {
+                for d in 0..hd {
+                    let (mut sk, mut sv) = (0.0f32, 0.0f32);
+                    for t in 0..n {
+                        sk += self.k[t * kvd + h * hd + d];
+                        sv += self.v[t * kvd + h * hd + d];
+                    }
+                    lc.mu[h * hd + d] = sk / n as f32;
+                    lc.mu[(nkv + h) * hd + d] = sv / n as f32;
+                }
+            }
+            lc.mu_set = true;
+        }
+        for t in 0..n {
+            let slot = (pos0 + t) % lc.slots;
+            for h in 0..c.n_head_kv {
+                let ks = &self.k[t * kvd + h * hd..t * kvd + (h + 1) * hd];
+                let vs = &self.v[t * kvd + h * hd..t * kvd + (h + 1) * hd];
+                let row = h * lc.slots + slot;
+                match lc.ty {
+                    KvType::F16 => {
+                        let dst = row * hd;
+                        f32_to_f16_slice(ks, &mut lc.k[dst..dst + hd]);
+                        f32_to_f16_slice(vs, &mut lc.v[dst..dst + hd]);
+                    }
+                    KvType::Q8_0 => {
+                        let rb = GgmlType::Q8_0.row_bytes(hd);
+                        store_q8_0(ks, &mut lc.kq[row * rb..(row + 1) * rb]);
+                        store_q8_0(vs, &mut lc.vq[row * rb..(row + 1) * rb]);
+                    }
+                    KvType::Turbo4 | KvType::Turbo4Kv => {
+                        let rb = crate::turbo::row_bytes_4(hd);
+                        let rot = lc.rot.as_ref().expect("turbo rotation");
+                        let nkv = c.n_head_kv;
+                        if lc.ty == KvType::Turbo4 {
+                            let rbk = GgmlType::Q8_0.row_bytes(hd);
+                            store_q8_0(ks, &mut lc.kq[row * rbk..(row + 1) * rbk]);
+                        } else {
+                            for ((o, x), m) in centered.iter_mut().zip(ks).zip(&lc.mu[h * hd..(h + 1) * hd]) {
+                                *o = x - m;
+                            }
+                            crate::turbo::quantize_4(rot, &centered, &mut scratch, &mut lc.kq[row * rb..(row + 1) * rb]);
+                        }
+                        for ((o, x), m) in centered.iter_mut().zip(vs).zip(&lc.mu[(nkv + h) * hd..(nkv + h + 1) * hd]) {
+                            *o = x - m;
+                        }
+                        crate::turbo::quantize_4(rot, &centered, &mut scratch, &mut lc.vq[row * rb..(row + 1) * rb]);
+                    }
+                }
+            }
+        }
+        let window = if swa { c.swa_window } else { 0 };
+        attention(
+            pool,
+            c.n_head,
+            c.n_head_kv,
+            hd,
+            n,
+            pos0,
+            window,
+            c.attn_softcap,
+            &self.q,
+            &self.cache[il],
+            &mut self.att,
+            &mut self.scores,
+            self.n_ctx,
+            sel,
+        );
+        if c.attn_output_gate {
+            for (a, &g) in self.att[..n * qd].iter_mut().zip(&self.q_gate[..n * qd]) {
+                *a *= 1.0 / (1.0 + (-g).exp());
+            }
+        }
+        self.acts.prepare(pool, &self.att, n, qd, &formats_for(&[&lw.wo]));
+        matmul(pool, &self.acts, &lw.wo, &mut self.o[..n * e]);
+        if let (Some(la), Some(ll)) = (lora_ref, layer_lora) {
+            la.apply(ll.attn_output.as_ref(), &self.att[..n * qd], n, &mut self.o[..n * e]);
+        }
     }
 }
 
@@ -691,6 +1104,80 @@ fn predict_moe_experts(pool: &ThreadPool, acts: &mut QuantActs, m: &MoeFfn, x: &
     picked
 }
 
+/// Hyper-connection mixer (Qwen4, llama.cpp `build_hc_mix`): RMS-normalize every stream
+/// with its own gammas, compute the gate `up(silu(down(xn) / n))`, and write the mean over
+/// the streams of `xn ⊙ sigmoid(gate)` into `out` (`[rows × n_embd]`). If the mixer has
+/// inject weights, `sc.inj` receives `inject(xn) / n` (`[rows × n]`).
+#[allow(clippy::too_many_arguments)]
+fn hc_mix(
+    pool: &ThreadPool,
+    acts: &mut QuantActs,
+    h: &HcWeights,
+    x: &[f32],
+    rows: usize,
+    nh: usize,
+    e: usize,
+    eps: f32,
+    sc: &mut HcScratch,
+    out: &mut [f32],
+) {
+    let hd = nh * e;
+    let lr = h.down.rows;
+    for t in 0..rows {
+        for st in 0..nh {
+            let o = t * hd + st * e;
+            rmsnorm(&mut sc.xn[o..o + e], &x[o..o + e], &h.norm[st * e..(st + 1) * e], eps);
+        }
+    }
+    let inv = 1.0 / nh as f32;
+    match &h.inject {
+        Some(inj) => {
+            acts.prepare(pool, &sc.xn, rows, hd, &formats_for(&[&h.down, inj]));
+            matmul_multi(
+                pool,
+                acts,
+                &mut [
+                    MatmulJob { w: &h.down, out: &mut sc.lo[..rows * lr], ld: lr },
+                    MatmulJob { w: inj, out: &mut sc.inj[..rows * nh], ld: nh },
+                ],
+            );
+            sc.inj[..rows * nh].iter_mut().for_each(|v| *v *= inv);
+        }
+        None => {
+            acts.prepare(pool, &sc.xn, rows, hd, &formats_for(&[&h.down]));
+            matmul(pool, acts, &h.down, &mut sc.lo[..rows * lr]);
+        }
+    }
+    sc.lo[..rows * lr].iter_mut().for_each(|v| *v = silu(*v * inv));
+    acts.prepare(pool, &sc.lo, rows, lr, &formats_for(&[&h.up]));
+    matmul(pool, acts, &h.up, &mut sc.gate[..rows * hd]);
+    for t in 0..rows {
+        let o = &mut out[t * e..(t + 1) * e];
+        o.fill(0.0);
+        for st in 0..nh {
+            let base = t * hd + st * e;
+            for i in 0..e {
+                let g = sc.gate[base + i];
+                o[i] += sc.xn[base + i] / (1.0 + (-g).exp());
+            }
+        }
+        o.iter_mut().for_each(|v| *v *= inv);
+    }
+}
+
+/// Add a block output back to every residual stream, stream `s` scaled by `2·sigmoid(inj_s)`
+/// (llama.cpp `build_hc_combine`).
+fn hc_combine(x: &mut [f32], block: &[f32], inj: &[f32], rows: usize, nh: usize, e: usize) {
+    for t in 0..rows {
+        let b = &block[t * e..(t + 1) * e];
+        for st in 0..nh {
+            let w = 2.0 / (1.0 + (-inj[t * nh + st]).exp());
+            let xs = &mut x[(t * nh + st) * e..(t * nh + st + 1) * e];
+            xs.iter_mut().zip(b).for_each(|(a, v)| *a += w * v);
+        }
+    }
+}
+
 /// Qwen3.5 Gated DeltaNet forward pass updating rolling `conv_buf` and recurrent `ssm_state`.
 #[allow(clippy::too_many_arguments)]
 fn delta_forward(
@@ -753,6 +1240,7 @@ fn delta_forward(
 
     let qs = 1.0 / (dk as f32).sqrt();
     let ratio = nv / nk.max(1);
+    let llama_layout = dc.variant == DeltaVariant::Qwen4;
     let mut o_all = vec![0.0f32; n * vd];
     let mut u = vec![0.0f32; dv];
     for t in 0..n {
@@ -763,8 +1251,9 @@ fn delta_forward(
         for kh in 0..nk {
             let qsrc = &row[kh * dk..(kh + 1) * dk];
             let ksrc = &row[kd + kh * dk..kd + (kh + 1) * dk];
-            let qinv = 1.0 / (dot_f32(qsrc, qsrc) + 1e-6).sqrt();
-            let kinv = 1.0 / (dot_f32(ksrc, ksrc) + 1e-6).sqrt();
+            let l2_eps = if llama_layout { eps } else { 1e-6 };
+            let qinv = 1.0 / (dot_f32(qsrc, qsrc) + l2_eps).sqrt();
+            let kinv = 1.0 / (dot_f32(ksrc, ksrc) + l2_eps).sqrt();
             for j in 0..dk {
                 qn[kh * dk + j] = qsrc[j] * qinv * qs;
                 kn[kh * dk + j] = ksrc[j] * kinv;
@@ -772,14 +1261,16 @@ fn delta_forward(
         }
         let vt_all = &row[2 * kd..];
         for h in 0..nv {
-            let kh = h / ratio;
+            // llama.cpp GGUFs tile the value heads over the key heads
+            let kh = if llama_layout { h % nk } else { h / ratio };
             let qt = &qn[kh * dk..(kh + 1) * dk];
             let kt = &kn[kh * dk..(kh + 1) * dk];
             let vt = &vt_all[h * dv..(h + 1) * dv];
             let be = 1.0 / (1.0 + (-b_raw[t * nv + h]).exp());
             let ax = a_raw[t * nv + h] + dl.dt_bias[h];
             let sp = if ax > 20.0 { ax } else { ax.exp().ln_1p() };
-            let al = (-dl.a_log[h].exp() * sp).exp();
+            // the qwen4exp converter stores ssm_a = -exp(A_log)
+            let al = if llama_layout { (dl.a_log[h] * sp).exp() } else { (-dl.a_log[h].exp() * sp).exp() };
             let s = &mut ds.ssm_state[h * dv * dk..(h + 1) * dv * dk];
             for i in 0..dv {
                 let srow = &mut s[i * dk..(i + 1) * dk];
@@ -801,13 +1292,14 @@ fn delta_forward(
         }
     }
 
-    // Gated RMSNorm per value head + silu(z) -> out_proj.
+    // Gated RMSNorm per value head + silu(z) (Qwen3.5) or sigmoid(z) (Qwen4) -> out_proj.
     for t in 0..n {
         for h in 0..nv {
             let off = (t * nv + h) * dv;
             rmsnorm_inplace(&mut o_all[off..off + dv], &dl.norm_w, eps);
             for i in 0..dv {
-                o_all[off + i] *= silu(z[t * vd + h * dv + i]);
+                let zv = z[t * vd + h * dv + i];
+                o_all[off + i] *= if llama_layout { 1.0 / (1.0 + (-zv).exp()) } else { silu(zv) };
             }
         }
     }
@@ -946,6 +1438,7 @@ fn attention(
     out: &mut [f32],
     scores: &mut [f32],
     n_ctx: usize,
+    sel: Option<&[Vec<u32>]>,
 ) {
     let qd = n_head * hd;
     let group = n_head / n_head_kv;
@@ -958,7 +1451,10 @@ fn attention(
         let g = h / group;
         let p = pos0 + t;
         let start = if window > 0 { (p + 1).saturating_sub(window) } else { 0 };
-        let len = p + 1 - start;
+        // QSA: attend only to the listed positions
+        let list = sel.map(|l| l[t].as_slice());
+        let len = list.map_or(p + 1 - start, |l| l.len());
+        let pos_at = |i: usize| list.map_or(start + i, |l| l[i] as usize);
         let qh = &q[t * qd + h * hd..t * qd + (h + 1) * hd];
         let sc = unsafe { std::slice::from_raw_parts_mut(sc_p.get().add(tid * n_ctx), len) };
         // row bytes of keys and of values (they differ for Turbo4: Q8_0 keys)
@@ -985,7 +1481,7 @@ fn attention(
         let q_mu = if cache.ty == KvType::Turbo4Kv { crate::kernels::dot_f32(qh, &cache.mu[g * hd..(g + 1) * hd]) } else { 0.0 };
         let mut max = f32::NEG_INFINITY;
         for (i, s) in sc.iter_mut().enumerate() {
-            let slot = (start + i) % slots;
+            let slot = pos_at(i) % slots;
             let row = g * slots + slot;
             let mut v = match cache.ty {
                 KvType::F16 => dot_f16_f32(&cache.k[row * hd..(row + 1) * hd], qh),
@@ -1009,7 +1505,7 @@ fn attention(
         let o = unsafe { std::slice::from_raw_parts_mut(out_p.get().add(t * qd + h * hd), hd) };
         o.fill(0.0);
         for (i, &s) in sc.iter().enumerate() {
-            let row = g * slots + (start + i) % slots;
+            let row = g * slots + pos_at(i) % slots;
             match cache.ty {
                 KvType::F16 => axpy_f16(o, s * inv, &cache.v[row * hd..(row + 1) * hd]),
                 KvType::Q8_0 => axpy_q8_0(o, s * inv, &cache.vq[row * rb..(row + 1) * rb]),
@@ -1113,8 +1609,8 @@ mod tests {
         let mut sc = vec![0.0; 2 * slots];
         // without and with soft-capping (where adding q·μ back is what keeps it exact)
         for softcap in [None, Some(5.0)] {
-            attention(&pool, n_head, n_kv, hd, n_tok, 20, 0, softcap, &q, &tq, &mut oa, &mut sc, slots);
-            attention(&pool, n_head, n_kv, hd, n_tok, 20, 0, softcap, &q, &f, &mut ob, &mut sc, slots);
+            attention(&pool, n_head, n_kv, hd, n_tok, 20, 0, softcap, &q, &tq, &mut oa, &mut sc, slots, None);
+            attention(&pool, n_head, n_kv, hd, n_tok, 20, 0, softcap, &q, &f, &mut ob, &mut sc, slots, None);
             for (a, b) in oa.iter().zip(&ob) {
                 assert!((a - b).abs() < 1e-2 * (1.0 + b.abs()), "softcap {softcap:?}: {a} vs {b}");
             }

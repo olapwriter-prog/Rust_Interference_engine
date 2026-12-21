@@ -146,6 +146,10 @@ pub fn vec_dot(ty: GgmlType, w: &[u8], a: ActRow<'_>, n: usize) -> f32 {
             }
             s
         }
+        (GgmlType::F8_E4M3, ActRow::F32(x)) => {
+            let lut = crate::quant::fp8_e4m3_table();
+            w[..n].iter().zip(&x[..n]).map(|(&b, &v)| lut[b as usize] * v).sum()
+        }
         (GgmlType::Q8_0, ActRow::Q8_0(a)) => {
             let a = &a[..n / QK];
             #[cfg(target_arch = "aarch64")]
