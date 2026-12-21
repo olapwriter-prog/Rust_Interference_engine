@@ -89,6 +89,11 @@ pub struct ServerConfig {
     pub headless: Option<PathBuf>,
     /// Text-to-speech engine (`--tts termux` or `--tts cmd:...`).
     pub tts: Option<tts::Backend>,
+    /// MeMo memory model for `POST /v1/memo` (the main model is the Executive).
+    pub memo_model: Option<PathBuf>,
+    pub memo_lora: Option<PathBuf>,
+    pub memo_ctx: usize,
+    pub memo_system: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -123,6 +128,10 @@ impl Default for ServerConfig {
             tool_recall: 0,
             headless: None,
             tts: None,
+            memo_model: None,
+            memo_lora: None,
+            memo_ctx: 2048,
+            memo_system: None,
         }
     }
 }
@@ -160,6 +169,8 @@ pub struct State {
     pages: VecDeque<(String, ui::Page, Option<Vec<u8>>)>,
     /// cross-verification log of active experts, layers, and similarity scores per request
     engagement_log: VecDeque<Value>,
+    /// MeMo memory model (with `--memo-model FILE`)
+    pub memo: Option<Engine>,
 }
 
 const MAX_PAGES: usize = 32;
@@ -229,6 +240,7 @@ impl State {
             headless,
             pages: VecDeque::new(),
             engagement_log: VecDeque::new(),
+            memo: None,
         }
     }
 
@@ -488,6 +500,47 @@ impl State {
 
 /// `/v1/ask`: pick every relevant headless tool, let the model fill their arguments, run
 /// them in parallel, learn from the outcomes and render the results as a categorized page.
+/// `POST /v1/memo {question, max_subquestions?, entity_rounds?, seek_rounds?,
+/// asks_per_round?, think?, executive_tokens?, memory_tokens?}`: MeMo's three-stage
+/// protocol, the main model as Executive and `--memo-model` as the memory.
+fn memo(body: &Value, state: &Arc<Mutex<State>>) -> Result<String, String> {
+    use rie_core::memo::{memo_query, LocalModel, MemoConfig};
+    let question = body.get("question").or_else(|| body.get("query")).and_then(Value::as_str).map(str::trim).unwrap_or("");
+    if question.is_empty() {
+        return Err("\"question\" is required".into());
+    }
+    let num = |k: &str, d: usize| body.get(k).and_then(Value::as_u64).map(|v| v as usize).unwrap_or(d);
+    let d = MemoConfig::default();
+    let cfg = MemoConfig {
+        max_subquestions: num("max_subquestions", d.max_subquestions).clamp(1, 16),
+        entity_rounds: num("entity_rounds", d.entity_rounds).min(32),
+        seek_rounds: num("seek_rounds", d.seek_rounds).min(32),
+        asks_per_round: num("asks_per_round", d.asks_per_round).clamp(1, 16),
+        executive_tokens: num("executive_tokens", d.executive_tokens).clamp(16, 16384),
+        memory_tokens: num("memory_tokens", d.memory_tokens).clamp(8, 4096),
+        ..d
+    };
+    let mut guard = lock(state);
+    let st = &mut *guard;
+    let memo_system = st.cfg.memo_system.clone();
+    let mem_engine = st.memo.as_mut().ok_or("no memory model: start the server with --memo-model FILE")?;
+    let mut mem = LocalModel::new(mem_engine);
+    if memo_system.is_some() {
+        mem.default_system = memo_system;
+    }
+    let mut exec = LocalModel::new(&mut st.engine);
+    exec.think = body.get("think").and_then(Value::as_bool).unwrap_or(false);
+    let t0 = Instant::now();
+    let r = memo_query(&mut exec, &mut mem, question, &cfg, &mut |_| {}).map_err(|e| e.to_string())?;
+    eprintln!(
+        "rie-server: memo: {} executive calls, {} memory questions, {:.1}s",
+        r.executive_calls,
+        r.memory_calls,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(r.to_json())
+}
+
 fn ask(body: &Value, state: &Arc<Mutex<State>>) -> Result<Value, String> {
     let question = body.get("question").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
     if question.is_empty() {
@@ -731,9 +784,32 @@ pub fn build_engine(cfg: &ServerConfig) -> Result<Engine, String> {
     Ok(engine)
 }
 
+/// Load the MeMo memory model (`--memo-model`): small, fully in RAM, its own context.
+pub fn build_memo_engine(cfg: &ServerConfig) -> Result<Option<Engine>, String> {
+    let Some(path) = &cfg.memo_model else { return Ok(None) };
+    let mc = ServerConfig {
+        model: path.clone(),
+        n_ctx: cfg.memo_ctx,
+        stream: false,
+        stream_experts: None,
+        gpu: false,
+        rl: false,
+        adapter: None,
+        lora: cfg.memo_lora.clone(),
+        ..ServerConfig::default()
+    };
+    let mc = ServerConfig { threads: cfg.threads, kv: cfg.kv, mlock: cfg.mlock, ..mc };
+    let e = build_engine(&mc)?;
+    eprintln!("rie-server: MeMo memory model {} (ctx {}), POST /v1/memo", path.display(), e.n_ctx());
+    Ok(Some(e))
+}
+
 /// Run the server forever.
 pub fn serve(cfg: ServerConfig) -> Result<(), String> {
     let t0 = Instant::now();
+    // the memory model first, so an expert-streaming main model sizes its cache from
+    // the RAM that is left
+    let memo = build_memo_engine(&cfg)?;
     let engine = build_engine(&cfg)?;
     eprintln!(
         "rie-server: loaded {} in {:.1}s on {} | ctx {} | tools: {} | online learning: {}",
@@ -750,7 +826,9 @@ pub fn serve(cfg: ServerConfig) -> Result<(), String> {
     );
     let listener = TcpListener::bind((cfg.host.as_str(), cfg.port)).map_err(|e| format!("bind {}:{}: {e}", cfg.host, cfg.port))?;
     eprintln!("rie-server: listening on http://{}:{}", cfg.host, listener.local_addr().map(|a| a.port()).unwrap_or(cfg.port));
-    serve_on(listener, Arc::new(Mutex::new(State::new(engine, cfg))));
+    let mut state = State::new(engine, cfg);
+    state.memo = memo;
+    serve_on(listener, Arc::new(Mutex::new(state)));
     Ok(())
 }
 
@@ -958,6 +1036,10 @@ fn route(req: &http::Request, w: &mut TcpStream, state: &Arc<Mutex<State>>) -> s
                 Err(e) => http::write_json(w, 500, &err_json(&e, "server_error"))?,
             }
         }
+        ("POST", "/v1/memo") => match memo(&body, state) {
+            Ok(v) => http::write_json(w, 200, &v)?,
+            Err(e) => http::write_json(w, 400, &err_json(&e, "invalid_request_error"))?,
+        },
         ("POST", "/v1/ask") => match ask(&body, state) {
             Ok(v) => http::write_json(w, 200, &v.to_string())?,
             Err(e) => http::write_json(w, 400, &err_json(&e, "invalid_request_error"))?,
@@ -1570,6 +1652,10 @@ pub fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
                 c.stream_experts.get_or_insert_with(Default::default).lookahead = val(&mut i)?.parse().map_err(|_| "bad --lookahead")?;
             }
             "--memory" => c.memory = Some(PathBuf::from(val(&mut i)?)),
+            "--memo-model" => c.memo_model = Some(PathBuf::from(val(&mut i)?)),
+            "--memo-lora" => c.memo_lora = Some(PathBuf::from(val(&mut i)?)),
+            "--memo-ctx" => c.memo_ctx = val(&mut i)?.parse().map_err(|_| "bad --memo-ctx")?,
+            "--memo-system" => c.memo_system = Some(val(&mut i)?),
             "--memory-size" => c.memory_size = val(&mut i)?.parse().map_err(|_| "bad --memory-size")?,
             "--recall" => c.recall = val(&mut i)?.parse().map_err(|_| "bad --recall")?,
             "--no-memory-tool" => c.memory_tool = false,
@@ -1683,6 +1769,15 @@ memory and tool knowledge (on the device):
       --recall N          observations recalled into each request (default 3, 0 = tool only)
       --no-memory-tool    do not offer the built-in recall_memory tool
       --tool-recall K     show the model only the K tools most relevant to the request
+
+MeMo (arXiv:2605.15156): answer from a small model fine-tuned on your documents:
+      --memo-model FILE   memory model; the main model (-m) is the Executive that questions
+                          it in three stages. POST /v1/memo {question: ...} returns
+                          {answer, entity, entity_confirmed, steps: [...], ...}
+      --memo-lora FILE    LoRA adapter holding the memory fine-tune
+      --memo-ctx N        memory model context (default 2048)
+      --memo-system TEXT  system prompt the memory model was fine-tuned with
+                          (Qwen2.5's default is added automatically)
 
 ask the phone (headless tools + on-the-fly UI):
       --headless-tools FILE  manifest of tools the server runs itself (commands or local HTTP);

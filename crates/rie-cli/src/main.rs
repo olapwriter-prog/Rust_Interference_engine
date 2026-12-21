@@ -27,6 +27,11 @@ enum Cmd {
     Run(RunArgs),
     /// Interactive chat using the model's chat template.
     Chat(ChatArgs),
+    /// Answer questions about a document collection the MeMo way (arXiv:2605.15156): the
+    /// model given with -m (the Executive) questions a small fine-tuned memory model
+    /// (--memory) in three stages, then writes the answer. Reads questions from stdin
+    /// when -q is not given.
+    Memo(MemoArgs),
     /// Measure prompt-processing and generation speed (llama-bench style).
     Bench(BenchArgs),
     /// Show model metadata.
@@ -240,6 +245,58 @@ struct ChatArgs {
     /// Override the chat template (llama3, chatml, gemma, phi3, mistral, granite, raw).
     #[arg(long)]
     template: Option<String>,
+}
+
+#[derive(Args)]
+struct MemoArgs {
+    /// The Executive model and how to run it (-m, --stream-experts, -t, …).
+    #[command(flatten)]
+    common: Common,
+    /// The memory model: a small GGUF fine-tuned on question–answer pairs about your
+    /// documents (or a base model plus --memory-lora).
+    #[arg(long)]
+    memory: PathBuf,
+    /// LoRA adapter holding the memory fine-tune.
+    #[arg(long)]
+    memory_lora: Option<PathBuf>,
+    /// Context window of the memory model (each question starts a fresh context).
+    #[arg(long, default_value_t = 2048)]
+    memory_ctx: usize,
+    /// System prompt for the memory model, when it was fine-tuned with one (Qwen2.5's
+    /// default system prompt is added automatically for Qwen2.5 chat templates).
+    #[arg(long)]
+    memory_system: Option<String>,
+    /// The question (otherwise questions are read from stdin, one per line).
+    #[arg(short, long)]
+    question: Option<String>,
+    /// Most sub-questions in the grounding stage.
+    #[arg(long, default_value_t = 6)]
+    max_subquestions: usize,
+    /// Executive calls for entity identification (paper: 7).
+    #[arg(long, default_value_t = 7)]
+    entity_rounds: usize,
+    /// Executive calls for answer seeking (paper: 8).
+    #[arg(long, default_value_t = 8)]
+    seek_rounds: usize,
+    /// Most follow-up questions per Executive call.
+    #[arg(long, default_value_t = 4)]
+    asks_per_round: usize,
+    /// Let a thinking Executive (Qwen3.5/Qwen4 templates) reason before each reply;
+    /// much slower, and needs a larger --executive-tokens.
+    #[arg(long)]
+    think: bool,
+    /// Token limit of one Executive reply.
+    #[arg(long, default_value_t = 768)]
+    executive_tokens: usize,
+    /// Token limit of one memory answer.
+    #[arg(long, default_value_t = 160)]
+    memory_tokens: usize,
+    /// Print each result as one JSON line on stdout instead of text.
+    #[arg(long)]
+    json: bool,
+    /// Do not print the memory model's answers while working.
+    #[arg(long)]
+    quiet: bool,
 }
 
 #[derive(Args)]
@@ -489,6 +546,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                 print_stream_stats(&e);
             }
         }
+        Cmd::Memo(a) => memo(a)?,
         Cmd::Bench(a) => {
             let gguf = match &a.synthetic {
                 Some(name) => {
@@ -633,6 +691,75 @@ fn parse_type(s: &str) -> Result<GgmlType, String> {
 
 /// `rie autotune`: what this machine has free, how fast the SSD reads experts, and the
 /// flags that follow.
+fn memo(a: MemoArgs) -> Result<(), Box<dyn std::error::Error>> {
+    use rie_core::memo::{memo_query, LocalModel, MemoConfig, MemoEvent};
+    // the memory model first: it is small, and an expert-streaming Executive then sizes
+    // its expert cache from the RAM that is left
+    let mc = Common {
+        model: Some(a.memory.clone()),
+        ctx: a.memory_ctx,
+        stream: false,
+        stream_experts: false,
+        gpu: false,
+        lora: a.memory_lora.clone(),
+        ..a.common.clone()
+    };
+    let mut mem_engine = build_engine(&mc, open_model(&mc)?)?;
+    let mut exec_engine = build_engine(&a.common, open_model(&a.common)?)?;
+    let cfg = MemoConfig {
+        max_subquestions: a.max_subquestions.max(1),
+        entity_rounds: a.entity_rounds,
+        seek_rounds: a.seek_rounds,
+        asks_per_round: a.asks_per_round.max(1),
+        memory_tokens: a.memory_tokens,
+        executive_tokens: a.executive_tokens,
+        ..Default::default()
+    };
+    let questions: Box<dyn Iterator<Item = String>> = match &a.question {
+        Some(q) => Box::new(std::iter::once(q.clone())),
+        None => {
+            eprintln!("memo: type a question per line (Ctrl-D to quit)");
+            Box::new(std::io::stdin().lock().lines().map_while(Result::ok))
+        }
+    };
+    for q in questions {
+        let q = q.trim();
+        if q.is_empty() {
+            continue;
+        }
+        let t0 = Instant::now();
+        let mut exec = LocalModel::new(&mut exec_engine);
+        exec.think = a.think;
+        let mut mem = LocalModel::new(&mut mem_engine);
+        if a.memory_system.is_some() {
+            mem.default_system = a.memory_system.clone();
+        }
+        let quiet = a.quiet;
+        let r = memo_query(&mut exec, &mut mem, q, &cfg, &mut |ev| {
+            if quiet {
+                return;
+            }
+            match ev {
+                MemoEvent::Step(s) => {
+                    eprintln!("  [{}] Q: {}\n  {:>width$}A: {}", s.stage.name(), s.question, "", s.answer, width = s.stage.name().len() + 2)
+                }
+                MemoEvent::Candidates(c) => eprintln!("  candidates: {}", c.join(" | ")),
+                MemoEvent::Entity { name, confirmed } => {
+                    eprintln!("  entity: {name} ({})", if *confirmed { "confirmed" } else { "best guess" })
+                }
+            }
+        })?;
+        if a.json {
+            println!("{}", r.to_json());
+        } else {
+            println!("{}", r.answer);
+        }
+        eprintln!("[memo: {} executive calls, {} memory questions, {:.1}s]", r.executive_calls, r.memory_calls, t0.elapsed().as_secs_f64());
+        print_stream_stats(&exec_engine);
+    }
+    Ok(())
+}
+
 fn autotune(path: &std::path::Path, ctx: usize, samples: usize, headroom_gb: f64) -> Result<(), Box<dyn std::error::Error>> {
     use rie_core::stream::{expert_bytes, non_expert_bytes};
     use rie_core::sysio::{aligned_span, mem_info, AlignedBuf, DirectFile};

@@ -23,6 +23,8 @@ jobs:
         run: cargo test -p rie-core
         env:
           RIE_DISABLE: simd
+      - name: MeMo endpoint (POST /v1/memo)
+        run: cargo test --release -p rie-server --test api memo_endpoint
       - name: C API smoke test
         run: |
           cargo build --release -p rie-cli -p rie-ffi
@@ -89,6 +91,13 @@ jobs:
           ./target/release/rie run -m tiny-moe.gguf -p "the phone" -n 24 --seed 3 --stream > layers.txt
           cmp plain.txt streamed.txt
           cmp plain.txt layers.txt
+      - name: MeMo with an expert-streaming Executive
+        shell: bash
+        run: |
+          ./target/release/rie synth tiny-qwen3moe --wtype Q4_0 --ctx 4096 --chat-template chatml -o exec.gguf
+          ./target/release/rie synth tiny-qwen2 --wtype Q8_0 --ctx 4096 --chat-template chatml -o mem.gguf
+          ./target/release/rie memo -m exec.gguf --stream-experts --memory mem.gguf -q "Which setting caps the cache?" --executive-tokens 24 --memory-tokens 12 --json > memo.json
+          grep -q '"executive_calls"' memo.json
 
   android-binary:
     name: Static ARM64 rie binary for phones (adb / Termux)

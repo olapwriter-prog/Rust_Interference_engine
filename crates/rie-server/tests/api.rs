@@ -41,10 +41,13 @@ fn start_server_with(tweak: impl FnOnce(&mut ServerConfig)) -> u16 {
         };
         let mut cfg = cfg;
         tweak(&mut cfg);
+        let memo = rie_server::build_memo_engine(&cfg).unwrap();
         let engine = build_engine(&cfg).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let state = Arc::new(Mutex::new(State::new(engine, cfg)));
+        let mut state = State::new(engine, cfg);
+        state.memo = memo;
+        let state = Arc::new(Mutex::new(state));
         std::thread::spawn(move || serve_on(listener, state));
         port
     }
@@ -293,4 +296,37 @@ fn memory_tool_cards_and_tool_recall() {
     assert_eq!(st, 200);
     assert!(md.starts_with("# Memory") && md.contains("**result** `weather.get` ✗"), "{md}");
     assert!(dir.join("observations.rmem").exists());
+}
+
+#[test]
+fn memo_endpoint_runs_the_three_stages() {
+    // without --memo-model the endpoint explains what is missing
+    let (st, b) = request("POST", "/v1/memo", Some(&json!({"question": "Which file sets the cache size?"})));
+    assert_eq!(st, 400);
+    assert!(b.contains("--memo-model"), "{b}");
+
+    let mem = std::env::temp_dir().join(format!("rie-server-memo-{}.gguf", std::process::id()));
+    std::fs::write(&mem, SyntheticSpec::tiny("qwen2", GgmlType::Q8_0).build()).unwrap();
+    let port = start_server_with(|c| {
+        c.rl = false;
+        c.auto_reward = false;
+        c.memo_model = Some(mem.clone());
+        c.memo_ctx = 512;
+    });
+    let (st, b) = request_to(port, "POST", "/v1/memo", Some(&json!({"question": ""})));
+    assert_eq!(st, 400, "{b}");
+    let body = json!({"question": "Which file sets the cache size?", "executive_tokens": 24, "memory_tokens": 12, "entity_rounds": 2, "seek_rounds": 2});
+    let (st, b) = request_to(port, "POST", "/v1/memo", Some(&body));
+    assert_eq!(st, 200, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    // random weights ignore the reply format: one grounding call, at most two idle entity
+    // calls (no entity, so no answer seeking) and the final synthesis
+    let exec = v["executive_calls"].as_u64().unwrap();
+    assert!((3..=4).contains(&exec), "{v}");
+    assert!(v["memory_calls"].as_u64().unwrap() >= 1, "{v}");
+    assert!(v["answer"].is_string() && v["entity"].is_null(), "{v}");
+    let steps = v["steps"].as_array().unwrap();
+    assert_eq!(steps.len() as u64, v["memory_calls"].as_u64().unwrap());
+    assert!(steps.iter().all(|s| s["stage"] == "grounding" && s["question"].is_string()), "{v}");
+    let _ = std::fs::remove_file(mem);
 }

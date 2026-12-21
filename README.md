@@ -113,6 +113,20 @@ harnesses such as the stitaP tool harness:
 
 See [docs/tool-harness.md](docs/tool-harness.md).
 
+## MeMo: a fine-tuned model as the memory
+
+[MeMo](https://arxiv.org/abs/2605.15156) answers questions about a document collection
+from a small model fine-tuned on it (the *memory model*), questioned by a larger
+*Executive* model in three stages: grounding, entity identification, and answer seeking
+followed by a final synthesis. The budgets and temperatures are the paper's. Both models run locally:
+
+```sh
+rie memo -m Qwen4-35B-A3B-Q4_K_M.gguf --stream-experts -c 8192 --memory memo-1.5b-Q8_0.gguf
+rie-server -m EXECUTIVE.gguf --memo-model MEMORY.gguf   # POST /v1/memo {"question": …}
+```
+
+See [docs/memo.md](docs/memo.md).
+
 ## Indian languages and speech
 
 - **Measured:** Telugu costs 8.7–14.8× more tokens than the same English text on common
