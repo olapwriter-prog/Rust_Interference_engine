@@ -275,7 +275,9 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
         GgmlType::Q8_0 if n % QK == 0 => {
             // NEON: 32 int8 -> f32 per block (the scalar reference below costs ~8x more; training expands every weight each step)
             use std::arch::aarch64::*;
-            // SAFETY: src holds n/32 whole 34-byte blocks (asserted above); loads are unaligned-safe.
+            // every load below stays inside src (checked here, also in release builds); loads are unaligned-safe
+            assert!(src.len() >= n / QK * 34, "Q8_0 row shorter than {n} values");
+            // SAFETY: src holds n/32 whole 34-byte blocks (asserted above).
             unsafe {
                 let op = dst.as_mut_ptr();
                 for b in 0..n / QK {

@@ -1010,8 +1010,11 @@ mod tests {
         let base = logits(src.clone(), &toks);
         let calib: Vec<u32> = (0..96u32).map(|i| (i * 37 + 11) % spec.n_vocab as u32).collect();
         // all experts used: identical to the dense model
-        let (img, rep) =
-            moefy(src.clone(), &MoefyOptions { n_expert: 4, n_used: 4, calib: Some(calib.clone()), threads: 2, kmeans_iters: 4 }).unwrap();
+        let (img, rep) = moefy(
+            src.clone(),
+            &MoefyOptions { n_expert: 4, n_used: 4, calib: Some(calib.clone()), threads: 2, kmeans_iters: 4, ..Default::default() },
+        )
+        .unwrap();
         let g = Arc::new(GgufFile::from_bytes(img).unwrap());
         assert!(crate::model::is_moe(&load_model_from(g.clone()).unwrap().0));
         let e = rel(&logits(g, &toks), &base);
@@ -1020,7 +1023,9 @@ mod tests {
         // half of the experts: runs, routes, and keeps most of the activation mass
         for calib in [Some(calib), None] {
             let has_calib = calib.is_some();
-            let (img, rep) = moefy(src.clone(), &MoefyOptions { n_expert: 4, n_used: 2, calib, threads: 2, kmeans_iters: 4 }).unwrap();
+            let (img, rep) =
+                moefy(src.clone(), &MoefyOptions { n_expert: 4, n_used: 2, calib, threads: 2, kmeans_iters: 4, ..Default::default() })
+                    .unwrap();
             let e = rel(&logits(Arc::new(GgufFile::from_bytes(img).unwrap()), &toks), &base);
             eprintln!(
                 "k=2/4 calibrated={has_calib}: rel logit error {e}, routed mass {:?}",
@@ -1031,6 +1036,32 @@ mod tests {
                 assert!(rep.iter().all(|r| r.routed_mass.unwrap() > 0.5));
             }
         }
+    }
+
+    #[test]
+    fn moefy_shared_expert_is_exact_with_all_experts_and_needs_calibration() {
+        let mut spec = SyntheticSpec::tiny("llama", GgmlType::F32);
+        spec.ctx = 256;
+        let src = Arc::new(GgufFile::from_bytes(spec.build()).unwrap());
+        let toks = [1u32, 7, 3, 9, 2, 5];
+        let base = logits(src.clone(), &toks);
+        let calib: Vec<u32> = (0..96u32).map(|i| (i * 37 + 11) % spec.n_vocab as u32).collect();
+        let sh = 4 * (spec.n_ff / 16);
+        let opts = |n_used, calib| MoefyOptions { n_expert: 4, n_used, calib, threads: 2, kmeans_iters: 4, shared: sh, calib_cap: 64 };
+        // shared expert plus every routed expert: the dense model, exactly
+        let (img, rep) = moefy(src.clone(), &opts(4, Some(calib.clone()))).unwrap();
+        assert!(rep.iter().all(|r| r.expert_size == (spec.n_ff - sh) / 4));
+        let g = Arc::new(GgufFile::from_bytes(img).unwrap());
+        assert!(g.tensors.iter().any(|t| t.name == "blk.0.ffn_down_shexp.weight"));
+        let e = rel(&logits(g, &toks), &base);
+        assert!(e < 1e-4, "shared + all experts must reproduce the dense model: {e}");
+        // fewer experts still runs; the shared expert keeps it closer to the dense model
+        let (img, _) = moefy(src.clone(), &opts(1, Some(calib))).unwrap();
+        let e = rel(&logits(Arc::new(GgufFile::from_bytes(img).unwrap()), &toks), &base);
+        assert!(e.is_finite() && e < 1.0, "{e}");
+        // shared neurons are picked from calibration, and must leave a divisible remainder
+        assert!(moefy(src.clone(), &opts(2, None)).is_err());
+        assert!(moefy(src, &MoefyOptions { shared: sh + 1, ..opts(2, Some(vec![1; 16])) }).is_err());
     }
 
     #[test]
