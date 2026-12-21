@@ -101,6 +101,9 @@ enum Cmd {
         /// Max calibration tokens.
         #[arg(long, default_value_t = 512)]
         calib_tokens: usize,
+        /// Neurons kept in an always-on shared expert (chosen from calibration; the rest become the routed experts).
+        #[arg(long, default_value_t = 0)]
+        shared: usize,
         #[arg(short, long, default_value_t = 4)]
         threads: usize,
         /// LoRA adapter GGUF(s) or a `router.json` LoRA-MoE bundle directory to pack/merge into MoE.
@@ -595,7 +598,7 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
             std::fs::write(&output, &img)?;
             println!("wrote {} ({:.1} MB → {:.1} MB, {})", output.display(), before as f64 / 1e6, img.len() as f64 / 1e6, target.name());
         }
-        Cmd::Moefy { input, output, experts, used, calib, calib_tokens, threads, lora, expert_calib } => {
+        Cmd::Moefy { input, output, experts, used, calib, calib_tokens, shared, threads, lora, expert_calib } => {
             let g = Arc::new(GgufFile::open(&input)?);
             let need_tok = calib.is_some() || !expert_calib.is_empty();
             let (base_model, tok_opt) = if need_tok || !lora.is_empty() {
@@ -638,8 +641,15 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 (img, rep, final_experts)
             } else {
-                let opts =
-                    rie_core::convert::MoefyOptions { n_expert: experts, n_used: used, calib: calib_toks, threads, ..Default::default() };
+                let opts = rie_core::convert::MoefyOptions {
+                    n_expert: experts,
+                    n_used: used,
+                    calib: calib_toks,
+                    threads,
+                    shared,
+                    calib_cap: calib_tokens.max(8),
+                    ..Default::default()
+                };
                 let (img, rep) = rie_core::convert::moefy(g, &opts)?;
                 (img, rep, experts)
             };

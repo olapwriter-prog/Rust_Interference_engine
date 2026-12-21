@@ -271,6 +271,31 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
                 *d = lut[b as usize];
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Q8_0 if n % QK == 0 => {
+            // NEON: 32 int8 -> f32 per block (the scalar reference below costs ~8x more; training expands every weight each step)
+            use std::arch::aarch64::*;
+            // SAFETY: src holds n/32 whole 34-byte blocks (asserted above); loads are unaligned-safe.
+            unsafe {
+                let op = dst.as_mut_ptr();
+                for b in 0..n / QK {
+                    let blk = src.as_ptr().add(b * 34);
+                    let d = f16::from_bits(u16::from_le_bytes([*blk, *blk.add(1)])).to_f32();
+                    let q = blk.add(2) as *const i8;
+                    let (q0, q1) = (vld1q_s8(q), vld1q_s8(q.add(16)));
+                    let vd = vdupq_n_f32(d);
+                    let o = op.add(b * QK);
+                    for (k, h) in
+                        [vmovl_s8(vget_low_s8(q0)), vmovl_s8(vget_high_s8(q0)), vmovl_s8(vget_low_s8(q1)), vmovl_s8(vget_high_s8(q1))]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        vst1q_f32(o.add(k * 8), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(h))), vd));
+                        vst1q_f32(o.add(k * 8 + 4), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(h))), vd));
+                    }
+                }
+            }
+        }
         _ => {
             let bs = ty.block_size();
             let bb = ty.block_bytes();
