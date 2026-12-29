@@ -740,10 +740,7 @@ pub fn tool_result_failed(content: &str) -> bool {
 /// Load the model and build the engine according to `cfg`.
 pub fn build_engine(cfg: &ServerConfig) -> Result<Engine, String> {
     let streaming = cfg.stream || cfg.stream_experts.is_some();
-    let (model, tok) = if streaming { load_model_streaming(&cfg.model) } else { load_model(&cfg.model) }.map_err(|e| e.to_string())?;
-    if cfg.mlock {
-        model.gguf.lock_in_memory();
-    }
+    let (mut model, tok) = if streaming { load_model_streaming(&cfg.model) } else { load_model(&cfg.model) }.map_err(|e| e.to_string())?;
     let n_ctx = cfg.n_ctx.min(model.cfg.ctx_train).max(64);
     let lora_path = cfg.lora.clone().or_else(|| rie_core::lora::active_adapter_path(&cfg.model));
     let wants_rl = cfg.rl || cfg.adapter.is_some();
@@ -767,8 +764,10 @@ pub fn build_engine(cfg: &ServerConfig) -> Result<Engine, String> {
         kv_type: cfg.kv,
         stream_layers: cfg.stream,
         stream_experts: cfg.stream_experts.clone(),
+        mlock: cfg.mlock,
         ..Default::default()
     };
+    ecfg.prepare_model(&mut model);
     let mut backend = CpuBackend::with_kv_type(model.clone(), make_pool(&ecfg), n_ctx, ecfg.batch(), ecfg.kv_type);
     ecfg.apply_streaming(&mut backend);
     let mut engine = Engine::with_backend(model, tok, Box::new(backend));
@@ -1740,7 +1739,7 @@ usage: rie-server -m MODEL.gguf [options]
 
   -m, --model FILE        GGUF model
   -c, --ctx-size N        context window (default 4096)
-  -t, --threads N         CPU threads (default: performance cores)
+  -t, --threads N         CPU threads (default: all for prompts, tuned while generating)
   -b, --batch-size N      prompt batch (default 64)
       --host H            bind address (default 127.0.0.1)
       --port P            port (default 8080)

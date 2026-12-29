@@ -78,6 +78,16 @@ impl Weight {
         v
     }
 
+    /// Low-bit weights repacked for speed (see [`crate::quant::iq`]); every value stays exact.
+    pub fn repacked(&self) -> Weight {
+        let out_row = GgmlType::Lut4.row_bytes(self.cols);
+        let mut out = vec![0u8; out_row * self.rows];
+        for (r, o) in out.chunks_exact_mut(out_row).enumerate() {
+            crate::quant::iq::repack_row(self.ty, self.row(r), o);
+        }
+        Weight::owned(GgmlType::Lut4, self.rows, self.cols, out)
+    }
+
     pub fn size_bytes(&self) -> usize {
         self.len
     }
@@ -86,6 +96,9 @@ impl Weight {
     /// `DontNeed`) on read-only file mappings, which [`crate::model::Model::advise_layer`]
     /// checks before calling.
     pub(crate) fn advise(&self, advice: crate::sysio::Advice) {
+        if self._owner.is_some() {
+            return; // heap memory: `DontNeed` would erase it
+        }
         crate::sysio::advise(self.ptr, self.len, advice);
     }
 }

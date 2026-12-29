@@ -5,6 +5,8 @@
 //! formats, `Q8_K` blocks of 256 for k-quants) so the inner loops are pure int8 dot
 //! products — the operation phones accelerate with `SDOT`/`SMMLA`.
 
+pub mod iq;
+mod iq_tables;
 pub mod reference;
 
 use half::{bf16, f16};
@@ -31,6 +33,17 @@ pub enum GgmlType {
     /// 8-bit float (1 sign, 4 exponent, 3 mantissa bits; "E4M3FN"): FP8 checkpoint tables
     /// that converters keep byte for byte (Qwen4's per-layer embedding table).
     F8_E4M3,
+    IQ1_S,
+    IQ1_M,
+    IQ2_XXS,
+    IQ2_XS,
+    IQ2_S,
+    IQ3_XXS,
+    IQ3_S,
+    IQ4_NL,
+    IQ4_XS,
+    /// Low-bit weights repacked in memory to 4-bit table indices (see [`iq`]); never in files.
+    Lut4,
 }
 
 impl GgmlType {
@@ -48,6 +61,15 @@ impl GgmlType {
             12 => Self::Q4_K,
             13 => Self::Q5_K,
             14 => Self::Q6_K,
+            16 => Self::IQ2_XXS,
+            17 => Self::IQ2_XS,
+            18 => Self::IQ3_XXS,
+            19 => Self::IQ1_S,
+            20 => Self::IQ4_NL,
+            21 => Self::IQ3_S,
+            22 => Self::IQ2_S,
+            23 => Self::IQ4_XS,
+            29 => Self::IQ1_M,
             30 => Self::BF16,
             43 => Self::F8_E4M3,
             _ => return None,
@@ -67,6 +89,16 @@ impl GgmlType {
             Self::Q4_K => 12,
             Self::Q5_K => 13,
             Self::Q6_K => 14,
+            Self::IQ2_XXS => 16,
+            Self::IQ2_XS => 17,
+            Self::IQ3_XXS => 18,
+            Self::IQ1_S => 19,
+            Self::IQ4_NL => 20,
+            Self::IQ3_S => 21,
+            Self::IQ2_S => 22,
+            Self::IQ4_XS => 23,
+            Self::IQ1_M => 29,
+            Self::Lut4 => u32::MAX,
             Self::BF16 => 30,
             Self::F8_E4M3 => 43,
         }
@@ -75,7 +107,7 @@ impl GgmlType {
     pub fn block_size(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 | Self::F8_E4M3 => 1,
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => QK,
+            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::IQ4_NL => QK,
             _ => QK_K,
         }
     }
@@ -94,6 +126,16 @@ impl GgmlType {
             Self::Q4_K => 144,
             Self::Q5_K => 176,
             Self::Q6_K => 210,
+            Self::IQ2_XXS => 66,
+            Self::IQ2_XS => 74,
+            Self::IQ3_XXS => 98,
+            Self::IQ1_S => 50,
+            Self::IQ4_NL => 18,
+            Self::IQ3_S => 110,
+            Self::IQ2_S => 82,
+            Self::IQ4_XS => 136,
+            Self::IQ1_M => 56,
+            Self::Lut4 => iq::LUT4_BYTES,
             Self::F8_E4M3 => 1,
         }
     }
@@ -118,15 +160,25 @@ impl GgmlType {
             Self::Q4_K => "Q4_K",
             Self::Q5_K => "Q5_K",
             Self::Q6_K => "Q6_K",
+            Self::IQ2_XXS => "IQ2_XXS",
+            Self::IQ2_XS => "IQ2_XS",
+            Self::IQ3_XXS => "IQ3_XXS",
+            Self::IQ1_S => "IQ1_S",
+            Self::IQ4_NL => "IQ4_NL",
+            Self::IQ3_S => "IQ3_S",
+            Self::IQ2_S => "IQ2_S",
+            Self::IQ4_XS => "IQ4_XS",
+            Self::IQ1_M => "IQ1_M",
+            Self::Lut4 => "LUT4",
             Self::F8_E4M3 => "F8_E4M3",
         }
     }
     /// Which activation format the fast dot kernel for this weight type consumes.
     pub fn act_format(self) -> ActFormat {
         match self {
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => ActFormat::Q8_0,
-            Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::Q2_K | Self::Q3_K => ActFormat::Q8K,
+            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::IQ4_NL => ActFormat::Q8_0,
             Self::F32 | Self::F16 | Self::BF16 | Self::F8_E4M3 => ActFormat::F32,
+            _ => ActFormat::Q8K,
         }
     }
 }
@@ -168,6 +220,95 @@ pub struct BlockQ8K {
     pub d: f32,
 }
 
+/// Two tokens' Q8_0 blocks interleaved in groups of 8 values, the layout `SMMLA` reads.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(16))]
+pub struct PairQ8_0 {
+    pub qs: [i8; 2 * QK],
+    /// scales `[d0, d1, d0, d1]`
+    pub d: [f32; 4],
+}
+
+/// Two tokens' [`BlockQ8K`] interleaved like [`PairQ8_0`].
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(16))]
+pub struct PairQ8K {
+    pub qs: [i8; 2 * QK_K],
+    /// sums of every 16 values, per token
+    pub sums: [[i16; 16]; 2],
+    pub d: [f32; 4],
+}
+
+fn interleave8(a: &[i8], b: &[i8], out: &mut [i8]) {
+    for ((o, a), b) in out.chunks_exact_mut(16).zip(a.chunks_exact(8)).zip(b.chunks_exact(8)) {
+        o[..8].copy_from_slice(a);
+        o[8..].copy_from_slice(b);
+    }
+}
+
+impl PairQ8_0 {
+    pub const ZERO: Self = PairQ8_0 { qs: [0; 2 * QK], d: [0.0; 4] };
+    pub fn set(&mut self, a: &BlockQ8_0, b: &BlockQ8_0) {
+        interleave8(&a.qs, &b.qs, &mut self.qs);
+        self.d = [a.d, b.d, a.d, b.d];
+    }
+}
+
+impl PairQ8K {
+    pub const ZERO: Self = PairQ8K { qs: [0; 2 * QK_K], sums: [[0; 16]; 2], d: [0.0; 4] };
+    pub fn set(&mut self, a: &BlockQ8K, b: &BlockQ8K) {
+        interleave8(&a.qs, &b.qs, &mut self.qs);
+        self.sums = [a.bsums, b.bsums];
+        self.d = [a.d, b.d, a.d, b.d];
+    }
+}
+
+/// Eight tokens' Q8_0 blocks interleaved in groups of 4 values, the layout `VPDPBUSD` and
+/// `VPMADDUBSW` read.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(32))]
+pub struct OctQ8_0 {
+    pub qs: [i8; 8 * QK],
+    pub sums: [i32; 8],
+    pub d: [f32; 8],
+}
+
+/// Eight tokens' [`BlockQ8K`] interleaved like [`OctQ8_0`].
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(32))]
+pub struct OctQ8K {
+    pub qs: [i8; 8 * QK_K],
+    /// sums of every 16 values, interleaved in pairs
+    pub sums: [i16; 8 * QK_K / 16],
+    pub d: [f32; 8],
+}
+
+impl OctQ8_0 {
+    pub const ZERO: Self = OctQ8_0 { qs: [0; 8 * QK], sums: [0; 8], d: [0.0; 8] };
+    /// Put one token's block in lane `t`.
+    pub fn set(&mut self, t: usize, a: &BlockQ8_0) {
+        for (o, q) in self.qs.chunks_exact_mut(32).zip(a.qs.chunks_exact(4)) {
+            o[4 * t..4 * t + 4].copy_from_slice(q);
+        }
+        self.sums[t] = a.qs.iter().map(|&q| q as i32).sum();
+        self.d[t] = a.d;
+    }
+}
+
+impl OctQ8K {
+    pub const ZERO: Self = OctQ8K { qs: [0; 8 * QK_K], sums: [0; 8 * QK_K / 16], d: [0.0; 8] };
+    /// Put one token's block in lane `t`.
+    pub fn set(&mut self, t: usize, a: &BlockQ8K) {
+        for (o, q) in self.qs.chunks_exact_mut(32).zip(a.qs.chunks_exact(4)) {
+            o[4 * t..4 * t + 4].copy_from_slice(q);
+        }
+        for (o, s) in self.sums.chunks_exact_mut(16).zip(a.bsums.chunks_exact(2)) {
+            o[2 * t..2 * t + 2].copy_from_slice(s);
+        }
+        self.d[t] = a.d;
+    }
+}
+
 impl Default for BlockQ8K {
     fn default() -> Self {
         BlockQ8K { qs: [0; QK_K], bsums: [0; QK_K / 16], d: 0.0 }
@@ -196,6 +337,11 @@ pub fn quantize_row_q8_0_scalar(x: &[f32], out: &mut [BlockQ8_0]) {
 }
 
 pub fn quantize_row_q8_k(x: &[f32], out: &mut [BlockQ8K]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::CpuFeatures::get().x86_simd() {
+        // SAFETY: the CPU features were just checked.
+        return unsafe { crate::kernels::avx2::quantize_q8_k(x, out) };
+    }
     debug_assert_eq!(x.len(), out.len() * QK_K);
     for (xb, ob) in x.chunks_exact(QK_K).zip(out.iter_mut()) {
         let mut amax = 0.0f32;

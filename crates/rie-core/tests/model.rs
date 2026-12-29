@@ -365,6 +365,9 @@ fn quantized_weights() {
         GgmlType::Q4_1,
         GgmlType::Q3_K,
         GgmlType::Q2_K,
+        GgmlType::IQ2_S,
+        GgmlType::IQ3_S,
+        GgmlType::IQ4_XS,
     ] {
         // the reference emulates 8-bit activations and the f16 KV cache, so remaining
         // differences are float summation order and rare rounding-tie flips
@@ -991,4 +994,57 @@ fn kv_formats_keep_real_model_perplexity() {
         eprintln!("{kv:?}: perplexity {p:.3} vs f16 {base:.3} ({:+.2}%)", 100.0 * (p / base - 1.0));
         assert!(p < base * (1.0 + max_rise), "{kv:?} perplexity {p} vs f16 {base}");
     }
+}
+
+/// Repacked low-bit weights give bit-identical logits.
+#[test]
+fn repacked_model_is_bit_identical() {
+    for ty in [GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::Q3_K] {
+        let g = Arc::new(GgufFile::from_bytes(SyntheticSpec::tiny("qwen3", ty).build()).unwrap());
+        let logits = |repack: bool| {
+            let (mut m, _) = load_model_from(g.clone()).unwrap();
+            if repack {
+                assert!(Arc::get_mut(&mut m).unwrap().repack_low_bit() > 0);
+                assert_eq!(m.main_type(), GgmlType::Lut4);
+            }
+            let pool = Arc::new(ThreadPool::new(PoolConfig { n_threads: 2, cores: vec![], spin: Duration::from_micros(20) }));
+            let mut b = CpuBackend::new(m.clone(), pool, 64, 8);
+            let mut l = vec![0.0f32; m.cfg.n_vocab];
+            b.forward(&[3, 1, 4, 1, 5], 0, false, &mut l).unwrap();
+            l
+        };
+        assert_eq!(logits(false), logits(true), "{ty:?}");
+    }
+}
+/// A layer that runs twice equals a model file holding that layer twice.
+#[test]
+fn repeated_layer_equals_duplicated_layer() {
+    let spec = SyntheticSpec { n_layer: 3, ..SyntheticSpec::tiny("llama", GgmlType::F16) };
+    let model = |order: &[usize]| {
+        let g = Arc::new(GgufFile::from_bytes(spec.build()).unwrap());
+        let (m, _) = load_model_from(g).unwrap();
+        let pool = Arc::new(ThreadPool::new(PoolConfig { n_threads: 2, cores: vec![], spin: Duration::from_micros(20) }));
+        let mut b = CpuBackend::new(m.clone(), pool, 64, 8);
+        b.set_layer_order(order).unwrap();
+        (b, m.cfg.n_vocab)
+    };
+    let toks = [1u32, 5, 9, 2, 7];
+    let run = |order: &[usize], split: usize| {
+        let (mut b, nv) = model(order);
+        let mut l = vec![0.0f32; nv];
+        b.forward(&toks[..split], 0, false, &mut l).unwrap();
+        for (i, t) in toks[split..].iter().enumerate() {
+            b.forward(&[*t], split + i, false, &mut l).unwrap();
+        }
+        l
+    };
+    // each run has its own KV cache: prompt batches and single steps agree
+    assert_close(&run(&[0, 1, 1, 2], 5), &run(&[0, 1, 1, 2], 1), 2e-3, "batch vs steps");
+    assert_ne!(run(&[0, 1, 1, 2], 5), run(&[0, 1, 2], 5));
+    // going back to the normal order restores the normal result
+    let (mut b, nv) = model(&[0, 1, 1, 2]);
+    b.set_layer_order(&[0, 1, 2]).unwrap();
+    let mut l = vec![0.0f32; nv];
+    b.forward(&toks, 0, false, &mut l).unwrap();
+    assert_eq!(l, run(&[0, 1, 2], 5));
 }

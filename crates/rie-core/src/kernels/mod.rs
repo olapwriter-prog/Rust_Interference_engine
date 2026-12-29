@@ -4,7 +4,7 @@
 //!   and newer, every Apple A-series since A11) and `SMMLA` (Armv8.6 i8mm — Cortex-X2/A710
 //!   and newer, Snapdragon 8 Gen 1+, Dimensity 9000+, Tensor G2+, Apple A15+) are detected
 //!   at runtime so a single binary runs optimally on old and new devices.
-//! * x86_64 (emulators, ChromeOS, development): AVX2+FMA+F16C.
+//! * x86_64 (laptops, cloud machines): AVX2+FMA+F16C, and VNNI for prompts where present.
 //! * Everything else: portable scalar code.
 
 #[cfg(target_arch = "x86_64")]
@@ -13,7 +13,7 @@ pub mod matmul;
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod neon;
 
-use crate::quant::{reference, BlockQ8K, BlockQ8_0, GgmlType, QK, QK_K};
+use crate::quant::{reference, BlockQ8K, BlockQ8_0, GgmlType, OctQ8K, OctQ8_0, PairQ8K, PairQ8_0, QK, QK_K};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -27,6 +27,9 @@ pub struct CpuFeatures {
     pub avx2: bool,
     pub fma: bool,
     pub f16c: bool,
+    /// `VPDPBUSD` with 256-bit registers: in the AVX-512 and in the plain AVX encoding
+    pub avx512_vnni: bool,
+    pub avx_vnni: bool,
 }
 
 impl CpuFeatures {
@@ -46,6 +49,11 @@ impl CpuFeatures {
             f.avx2 = is_x86_feature_detected!("avx2");
             f.fma = is_x86_feature_detected!("fma");
             f.f16c = is_x86_feature_detected!("f16c");
+            f.avx512_vnni = is_x86_feature_detected!("avx512vnni") && is_x86_feature_detected!("avx512vl");
+            // CPUID leaf 7, subleaf 1, EAX bit 4 (the detection macro needs a newer compiler)
+            #[allow(unused_unsafe)]
+            let leaf = |l, s| unsafe { std::arch::x86_64::__cpuid_count(l, s) };
+            f.avx_vnni = f.avx2 && leaf(0, 0).eax >= 7 && leaf(7, 0).eax >= 1 && leaf(7, 1).eax >> 4 & 1 == 1;
         }
         // Allow forcing slower paths for testing / A-B benchmarking.
         if let Ok(v) = std::env::var("RIE_DISABLE") {
@@ -59,6 +67,11 @@ impl CpuFeatures {
                         f.i8mm = false;
                     }
                     "avx2" => f.avx2 = false,
+                    "avx512" => f.avx512_vnni = false,
+                    "vnni" => {
+                        f.avx512_vnni = false;
+                        f.avx_vnni = false;
+                    }
                     "simd" => {
                         f.neon = false;
                         f.dotprod = false;
@@ -95,6 +108,8 @@ impl CpuFeatures {
             (self.avx2, "AVX2"),
             (self.fma, "FMA"),
             (self.f16c, "F16C"),
+            (self.avx512_vnni, "AVX512-VNNI"),
+            (self.avx_vnni, "AVX-VNNI"),
         ] {
             if on {
                 v.push(name);
@@ -115,6 +130,8 @@ impl CpuFeatures {
             "neon-dotprod"
         } else if self.neon {
             "neon"
+        } else if self.x86_simd() && (self.avx512_vnni || self.avx_vnni) {
+            "avx2-vnni"
         } else if self.x86_simd() {
             "avx2"
         } else {
@@ -188,6 +205,10 @@ pub fn vec_dot(ty: GgmlType, w: &[u8], a: ActRow<'_>, n: usize) -> f32 {
             if f.neon {
                 return unsafe { neon::dot_q5_0(f, w, a) };
             }
+            #[cfg(target_arch = "x86_64")]
+            if f.x86_simd() {
+                return unsafe { avx2::dot_q5_0(w, a) };
+            }
             reference::vec_dot_q5_0(w, a)
         }
         (GgmlType::Q5_1, ActRow::Q8_0(a)) => {
@@ -206,7 +227,7 @@ pub fn vec_dot(ty: GgmlType, w: &[u8], a: ActRow<'_>, n: usize) -> f32 {
             }
             #[cfg(target_arch = "x86_64")]
             if f.x86_simd() {
-                return unsafe { avx2::dot_q4_k(w, a) };
+                return unsafe { avx2::dot_q4_q5_k::<false>(w, a) };
             }
             reference::vec_dot_q4_k(w, a)
         }
@@ -215,6 +236,10 @@ pub fn vec_dot(ty: GgmlType, w: &[u8], a: ActRow<'_>, n: usize) -> f32 {
             #[cfg(target_arch = "aarch64")]
             if f.neon {
                 return unsafe { neon::dot_q5_k(f, w, a) };
+            }
+            #[cfg(target_arch = "x86_64")]
+            if f.x86_simd() {
+                return unsafe { avx2::dot_q4_q5_k::<true>(w, a) };
             }
             reference::vec_dot_q5_k(w, a)
         }
@@ -230,9 +255,49 @@ pub fn vec_dot(ty: GgmlType, w: &[u8], a: ActRow<'_>, n: usize) -> f32 {
             }
             reference::vec_dot_q6_k(w, a)
         }
-        (GgmlType::Q2_K | GgmlType::Q3_K, ActRow::Q8K(a)) => reference::vec_dot_k_generic(ty, w, &a[..n / QK_K]),
+        (GgmlType::IQ4_NL, ActRow::Q8_0(a)) => {
+            let a = &a[..n / QK];
+            #[cfg(target_arch = "aarch64")]
+            if f.neon {
+                return unsafe { neon::dot_iq4_nl(f, w, a) };
+            }
+            #[cfg(target_arch = "x86_64")]
+            if f.x86_simd() {
+                return unsafe { avx2::dot_iq4_nl(w, a) };
+            }
+            reference::vec_dot_iq4_nl(w, a)
+        }
+        (_, ActRow::Q8K(a)) if is_low_bit(ty) => {
+            let a = &a[..n / QK_K];
+            assert!(w.len() >= ty.row_bytes(n));
+            #[cfg(target_arch = "aarch64")]
+            if f.neon {
+                return unsafe { neon::dot_low_bit(f, ty, w, [a]) }[0];
+            }
+            #[cfg(target_arch = "x86_64")]
+            if f.x86_simd() {
+                // SAFETY: AVX2 was detected and the row holds as many blocks as the activations.
+                return unsafe {
+                    match ty {
+                        GgmlType::Q3_K => avx2::dot_q3_k(w, a),
+                        GgmlType::Lut4 => avx2::dot_lut4(w, a),
+                        _ => {
+                            let [r] = avx2::dot_low_bit(ty, w, [a]);
+                            r
+                        }
+                    }
+                };
+            }
+            reference::vec_dot_k_generic(ty, w, a)
+        }
         _ => panic!("vec_dot: activation format does not match weight type {ty:?}"),
     }
+}
+
+/// Types served by the generic 256-value kernels: Q2_K, Q3_K, IQ1-IQ3, IQ4_XS and Lut4.
+#[inline]
+fn is_low_bit(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::IQ4_XS | GgmlType::Lut4) || crate::quant::iq::can_repack(ty)
 }
 
 /// One weight row dotted with four activation rows (prompt processing). Returns `None`
@@ -269,6 +334,7 @@ pub(crate) fn vec_dot_x4(ty: GgmlType, w: &[u8], a: [ActRow<'_>; 4]) -> Option<[
                 (GgmlType::Q4_K, false) => Some(neon::x4_neon::dot4_q4_k(w, q8k!())),
                 (GgmlType::Q6_K, true) => Some(neon::dot4_q6_k(w, q8k!())),
                 (GgmlType::Q6_K, false) => Some(neon::x4_neon::dot4_q6_k(w, q8k!())),
+                _ if is_low_bit(ty) => Some(neon::dot_low_bit(f, ty, w, q8k!())),
                 _ => None,
             }
         };
@@ -280,6 +346,7 @@ pub(crate) fn vec_dot_x4(ty: GgmlType, w: &[u8], a: [ActRow<'_>; 4]) -> Option<[
                 GgmlType::Q8_0 => Some(avx2::dot4_q8_0(w, q8_0!())),
                 GgmlType::Q4_0 => Some(avx2::dot4_q4_0(w, q8_0!())),
                 GgmlType::Q4_K => Some(avx2::dot4_q4_k(w, q8k!())),
+                _ if is_low_bit(ty) || matches!(ty, GgmlType::Q5_K | GgmlType::Q6_K) => Some(avx2::dot_low_bit(ty, w, q8k!())),
                 _ => None,
             }
         };
@@ -291,36 +358,104 @@ pub(crate) fn vec_dot_x4(ty: GgmlType, w: &[u8], a: [ActRow<'_>; 4]) -> Option<[
 pub(crate) fn has_x4(ty: GgmlType) -> bool {
     let f = CpuFeatures::get();
     if cfg!(target_arch = "aarch64") && f.neon {
-        matches!(ty, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K)
+        matches!(ty, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K) || is_low_bit(ty)
     } else if cfg!(target_arch = "x86_64") && f.x86_simd() {
-        matches!(ty, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_K)
+        matches!(ty, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K) || is_low_bit(ty)
     } else {
         false
     }
 }
 
-/// 2x2 tile: two weight rows × two activation rows using `SMMLA`, returning
-/// `[w0·a0, w0·a1, w1·a0, w1·a1]`. Only for Q4_0 / Q8_0 on i8mm hardware.
-#[inline]
-#[allow(unused_variables)]
-pub(crate) fn mmla_2x2(ty: GgmlType, w0: &[u8], w1: &[u8], a0: &[BlockQ8_0], a1: &[BlockQ8_0]) -> Option<[f32; 4]> {
-    #[cfg(target_arch = "aarch64")]
-    {
-        let f = CpuFeatures::get();
-        if f.i8mm {
-            return match ty {
-                GgmlType::Q8_0 => Some(unsafe { neon::mmla_q8_0(w0, w1, a0, a1) }),
-                GgmlType::Q4_0 => Some(unsafe { neon::mmla_q4_0(w0, w1, a0, a1) }),
-                _ => None,
-            };
-        }
-    }
-    None
+/// Activation pairs of `P` × 2 tokens, in the format the weight type needs.
+#[derive(Clone, Copy)]
+pub(crate) enum ActPairs<'a, const P: usize> {
+    Q8_0([&'a [PairQ8_0]; P]),
+    Q8K([&'a [PairQ8K]; P]),
 }
 
+/// Two weight rows × `2 P` tokens using `SMMLA`: `[w0·a0, w0·a1, w1·a0, w1·a1]` per pair.
+/// Only for the types and CPUs of [`has_mmla`].
+#[inline]
+#[allow(unused_variables)]
+pub(crate) fn mmla_tile<const P: usize>(ty: GgmlType, w: [&[u8]; 2], a: ActPairs<'_, P>) -> [[f32; 4]; P] {
+    debug_assert!(has_mmla(ty));
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: callers check `has_mmla`; rows hold as many blocks as the activations.
+    unsafe {
+        match (ty, a) {
+            (GgmlType::Q8_0, ActPairs::Q8_0(a)) => return neon::tile_q8_0(w, a),
+            (GgmlType::Q4_0, ActPairs::Q8_0(a)) => return neon::tile_q4_0(w, a),
+            (GgmlType::Q5_0, ActPairs::Q8_0(a)) => return neon::tile_q5_0(w, a),
+            (GgmlType::Q4_K, ActPairs::Q8K(a)) => return neon::tile_q4_k(w, a),
+            (GgmlType::Q5_K, ActPairs::Q8K(a)) => return neon::tile_q5_k(w, a),
+            (GgmlType::Q6_K, ActPairs::Q8K(a)) => return neon::tile_q6_k(w, a),
+            (GgmlType::IQ4_NL, ActPairs::Q8_0(a)) => return neon::tile_iq4_nl(w, a),
+            (_, ActPairs::Q8K(a)) => return neon::tile_low_bit(ty, w, a),
+            _ => {}
+        }
+    }
+    unreachable!("no SMMLA tile for {ty:?}")
+}
+
+/// Does [`mmla_tile`] support this weight type on this CPU?
 #[inline]
 pub(crate) fn has_mmla(ty: GgmlType) -> bool {
-    CpuFeatures::get().i8mm && matches!(ty, GgmlType::Q8_0 | GgmlType::Q4_0) && cfg!(target_arch = "aarch64")
+    use GgmlType::*;
+    cfg!(target_arch = "aarch64")
+        && CpuFeatures::get().i8mm
+        && (is_low_bit(ty) || matches!(ty, Q8_0 | Q4_0 | Q5_0 | Q4_K | Q5_K | Q6_K | IQ4_NL))
+}
+
+/// Activations of `M` × 8 tokens, in the format the weight type needs.
+#[derive(Clone, Copy)]
+pub(crate) enum ActOcts<'a, const M: usize> {
+    Q8_0([&'a [OctQ8_0]; M]),
+    Q8K([&'a [OctQ8K]; M]),
+}
+
+#[cfg(target_arch = "x86_64")]
+fn vnni() -> u8 {
+    let f = CpuFeatures::get();
+    if f.avx512_vnni {
+        avx2::AVX512_VNNI
+    } else if f.avx_vnni {
+        avx2::AVX_VNNI
+    } else {
+        avx2::AVX2
+    }
+}
+
+/// Does [`oct_tile`] support this weight type on this CPU?
+#[inline]
+pub(crate) fn has_oct(ty: GgmlType) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return CpuFeatures::get().x86_simd() && avx2::has_oct(ty, vnni());
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = ty;
+        false
+    }
+}
+
+/// One weight row × `8 M` tokens. Only for the types and CPUs of [`has_oct`].
+#[inline]
+#[allow(unused_variables)]
+pub(crate) fn oct_tile<const M: usize>(ty: GgmlType, w: &[u8], a: ActOcts<'_, M>) -> [[f32; 8]; M] {
+    debug_assert!(has_oct(ty));
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: callers check `has_oct`; the row holds as many blocks as the activations.
+    unsafe {
+        return match (a, vnni()) {
+            (ActOcts::Q8K(a), avx2::AVX512_VNNI) => avx2::oct_q8k::<{ avx2::AVX512_VNNI }, M>(ty, w, a),
+            (ActOcts::Q8K(a), avx2::AVX_VNNI) => avx2::oct_q8k::<{ avx2::AVX_VNNI }, M>(ty, w, a),
+            (ActOcts::Q8K(a), _) => avx2::oct_q8k::<{ avx2::AVX2 }, M>(ty, w, a),
+            (ActOcts::Q8_0(a), avx2::AVX512_VNNI) => avx2::oct_q8_0::<{ avx2::AVX512_VNNI }, M>(ty, w, a),
+            (ActOcts::Q8_0(a), avx2::AVX_VNNI) => avx2::oct_q8_0::<{ avx2::AVX_VNNI }, M>(ty, w, a),
+            (ActOcts::Q8_0(a), _) => avx2::oct_q8_0::<{ avx2::AVX2 }, M>(ty, w, a),
+        };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unreachable!("no 8-token tile for {ty:?}")
 }
 
 #[inline]

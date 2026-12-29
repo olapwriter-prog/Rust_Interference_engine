@@ -16,10 +16,34 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// When to repack low-bit weights in RAM (see [`Model::repack_low_bit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Repack {
+    /// If the copy takes at most half of the available RAM.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl Repack {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "auto" => Repack::Auto,
+            "on" => Repack::On,
+            "off" => Repack::Off,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
-    /// Worker threads (default: number of performance cores, max 8).
+    /// Worker threads for everything. Default: every core for prompts, and for generation
+    /// the count found fastest during the first tokens (see [`ThreadPool::decode`]).
     pub n_threads: Option<usize>,
+    /// Threads for prompt processing only (default: `n_threads`, or every useful core).
+    pub n_threads_batch: Option<usize>,
     /// Context window (KV cache size). Default 4096; capped at the model's training context.
     pub n_ctx: usize,
     /// Max tokens per forward pass during prompt processing.
@@ -41,6 +65,11 @@ pub struct EngineConfig {
     /// Prompt batch while streaming experts: each layer's experts are read about once per
     /// batch, so long prompts run layer by layer over large batches.
     pub stream_batch: usize,
+    /// Run layers `first..=last` this many times in a row instead of once (see
+    /// [`CpuBackend::set_layer_order`]). Helps few models: measure with `rie layers`.
+    pub repeat_layers: Option<(usize, usize, usize)>,
+    /// Trade RAM for speed on IQ1/IQ2/IQ3/Q3_K models, without changing any result.
+    pub repack: Repack,
 }
 
 impl EngineConfig {
@@ -56,6 +85,29 @@ impl EngineConfig {
         } else {
             self.n_batch
         }
+    }
+
+    /// Prepare a freshly loaded model for the CPU backend: lock or repack its weights.
+    pub fn prepare_model(&self, model: &mut Arc<Model>) {
+        if self.mlock {
+            model.gguf.lock_in_memory();
+        }
+        // streamed weights must stay file-backed
+        let Some(m) = Arc::get_mut(model).filter(|_| !self.streaming() && self.repack != Repack::Off) else { return };
+        let need = m.repack_bytes() as u64;
+        let room = crate::sysio::mem_info().map_or(0, |i| i.available / 2);
+        if need > 0 && (self.repack == Repack::On || need <= room) {
+            let t0 = Instant::now();
+            m.repack_low_bit();
+            eprintln!("rie: repacked low-bit weights for speed: {:.2} GB RAM, {:.2}s", need as f64 / 1e9, t0.elapsed().as_secs_f64());
+        }
+    }
+
+    /// Layer order for `n` layers with [`EngineConfig::repeat_layers`] applied.
+    pub fn layer_order(&self, n: usize) -> Vec<usize> {
+        let Some((a, b, times)) = self.repeat_layers else { return (0..n).collect() };
+        let block = (0..times.max(1)).flat_map(|_| a..=b);
+        (0..a).chain(block).chain(b + 1..n).collect()
     }
 
     /// Apply the streaming settings to a CPU backend (expert streaming falls back to layer
@@ -88,6 +140,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         EngineConfig {
             n_threads: None,
+            n_threads_batch: None,
             n_ctx: 4096,
             n_batch: 64,
             pin_threads: true,
@@ -97,6 +150,8 @@ impl Default for EngineConfig {
             stream_layers: false,
             stream_experts: None,
             stream_batch: 256,
+            repeat_layers: None,
+            repack: Repack::Auto,
         }
     }
 }
@@ -250,7 +305,12 @@ pub fn load_model_from(gguf: Arc<GgufFile>) -> Result<(Arc<Model>, Arc<Tokenizer
 /// Create the shared worker pool according to `cfg` and the detected SoC topology.
 pub fn make_pool(cfg: &EngineConfig) -> Arc<ThreadPool> {
     let topo = CpuTopology::detect();
-    let n_threads = cfg.n_threads.unwrap_or_else(|| topo.recommended_threads()).max(1);
+    let decode = cfg.n_threads.unwrap_or_else(|| topo.recommended_threads()).max(1);
+    let batch = cfg.n_threads_batch.or(cfg.n_threads).unwrap_or_else(|| topo.batch_threads()).max(1);
+    // Workers beyond both counts only run if tuning finds that generation gains from them:
+    // on x86 the second hardware thread of a core can help.
+    let spare = if cfg!(target_arch = "x86_64") && cfg.n_threads.is_none() { topo.n_logical } else { 1 };
+    let n_threads = decode.max(batch).max(spare);
     let mut cores = Vec::new();
     if cfg.pin_threads && topo.can_pin() {
         let perf = topo.performance_cores();
@@ -258,21 +318,26 @@ pub fn make_pool(cfg: &EngineConfig) -> Arc<ThreadPool> {
         crate::cpu::pin_current_thread(&cores);
     }
     crate::cpu::boost_current_thread();
-    Arc::new(ThreadPool::new(PoolConfig { n_threads, cores, spin: cfg.spin }))
+    let pool = ThreadPool::new(PoolConfig { n_threads, cores, spin: cfg.spin });
+    pool.set_batch_threads(batch);
+    // time spent waiting for storage says nothing about threads
+    pool.set_decode_threads(decode, cfg.n_threads.is_none() && !cfg.streaming());
+    Arc::new(pool)
 }
 
 impl Engine {
     /// Load a GGUF model on the CPU backend.
     pub fn load(path: impl AsRef<Path>, cfg: EngineConfig) -> Result<Self> {
         let path = path.as_ref();
-        let (model, tokenizer) = if cfg.streaming() { load_model_streaming(path)? } else { load_model(path)? };
-        if cfg.mlock {
-            model.gguf.lock_in_memory();
-        }
+        let (mut model, tokenizer) = if cfg.streaming() { load_model_streaming(path)? } else { load_model(path)? };
+        cfg.prepare_model(&mut model);
         let n_ctx = cfg.n_ctx.min(model.cfg.ctx_train).max(16);
         let pool = make_pool(&cfg);
         let mut backend = CpuBackend::with_kv_type(model.clone(), pool, n_ctx, cfg.batch(), cfg.kv_type);
         cfg.apply_streaming(&mut backend);
+        if cfg.repeat_layers.is_some() {
+            backend.set_layer_order(&cfg.layer_order(model.layers.len()))?;
+        }
         let mut eng = Self::with_backend(model, tokenizer, Box::new(backend));
         if let Some(lora_path) = active_adapter_path(path) {
             let sel = LoraSelection::load(&lora_path, eng.model.cfg.n_layer)?;
@@ -315,6 +380,12 @@ impl Engine {
 
     pub fn n_cached(&self) -> usize {
         self.cached.len()
+    }
+
+    /// Change the order the model's layers run in and forget the conversation.
+    pub fn set_layer_order(&mut self, order: &[usize]) -> Result<()> {
+        self.reset();
+        self.backend.set_layer_order(order)
     }
 
     /// Forget the conversation (the KV cache is simply overwritten later).

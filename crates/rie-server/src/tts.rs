@@ -300,7 +300,7 @@ mod tests {
         // the "engine" appends each utterance to a file, one line per call
         let log = std::env::temp_dir().join(format!("rie-tts-log-{}", std::process::id()));
         let _ = std::fs::remove_file(&log);
-        let script = format!("printf '%s|%s\\n' \"$0\" \"$1\" >> {}", log.display());
+        let script = format!("printf '%s|%s\\n' \"$0\" \"$1\" >> '{}'", log.display().to_string().replace('\\', "/"));
         let backend = Backend::Command(vec!["sh".into(), "-c".into(), script, "{lang}".into(), "{text}".into()]);
         let mut sp = Speaker::start(backend, "te", "");
         for piece in ["ఈరోజు ఉష్ణోగ్రత 18.4°C. ", "వర్షం ", "60% అవకాశం", " ఉంది."]

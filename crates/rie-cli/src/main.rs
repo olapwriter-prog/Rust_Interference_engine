@@ -3,7 +3,7 @@
 use clap::{Args, Parser, Subcommand};
 use rie_core::chat::{Message, Role};
 use rie_core::cpu::CpuTopology;
-use rie_core::engine::{load_model_from, make_pool, Engine, EngineConfig, GenerateParams};
+use rie_core::engine::{load_model_from, make_pool, Engine, EngineConfig, GenerateParams, Repack};
 use rie_core::gguf::GgufFile;
 use rie_core::model::cpu::CpuBackend;
 use rie_core::quant::GgmlType;
@@ -113,6 +113,18 @@ enum Cmd {
         #[arg(long)]
         expert_calib: Vec<PathBuf>,
     },
+    /// Find layers that predict better when they run twice: scores every candidate on the
+    /// first half of a text and checks the best ones on the second half. Small gains are
+    /// usually noise: confirm them with `rie perplexity` on other texts.
+    Layers {
+        #[command(flatten)]
+        common: Common,
+        #[arg(short, long)]
+        file: PathBuf,
+        /// 512-token windows per half.
+        #[arg(long, default_value_t = 4)]
+        windows: usize,
+    },
     /// Compute perplexity over a text file.
     Perplexity {
         #[command(flatten)]
@@ -129,9 +141,21 @@ struct Common {
     /// Path to a GGUF model.
     #[arg(short, long)]
     model: Option<PathBuf>,
-    /// Worker threads (default: performance cores).
+    /// Worker threads for everything (default: all cores for prompts; for generation the
+    /// fastest count, found while generating).
     #[arg(short, long)]
     threads: Option<usize>,
+    /// Threads for prompt processing only (default: --threads, or all cores).
+    #[arg(long)]
+    threads_batch: Option<usize>,
+    /// Run a block of layers more than once per token, e.g. 12-15 (twice) or 12-15x3.
+    /// Slower, and most models get worse: find candidates with `rie layers`.
+    #[arg(long, value_parser = parse_repeat)]
+    repeat_layers: Option<(usize, usize, usize)>,
+    /// Repack low-bit weights (IQ1, IQ2, IQ3, Q3_K) in RAM: faster, same results, but about
+    /// 4.75 bits per weight of extra memory. auto (if it fits in half of the free RAM), on, off.
+    #[arg(long, default_value = "auto", value_parser = |s: &str| Repack::parse(s).ok_or("use auto, on or off"))]
+    repack: Repack,
     /// Context window.
     #[arg(short = 'c', long, default_value_t = 4096)]
     ctx: usize,
@@ -328,6 +352,9 @@ struct BenchArgs {
 fn engine_config(c: &Common) -> EngineConfig {
     EngineConfig {
         n_threads: c.threads,
+        n_threads_batch: c.threads_batch,
+        repack: c.repack,
+        repeat_layers: c.repeat_layers,
         n_ctx: c.ctx,
         n_batch: c.batch,
         pin_threads: !c.no_pin,
@@ -351,11 +378,12 @@ fn engine_config(c: &Common) -> EngineConfig {
 
 fn build_engine(c: &Common, gguf: Arc<GgufFile>) -> Result<Engine, Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    let (model, tok) = load_model_from(gguf)?;
-    let cfg = engine_config(c);
-    if cfg.mlock {
-        model.gguf.lock_in_memory();
+    let (mut model, tok) = load_model_from(gguf)?;
+    let mut cfg = engine_config(c);
+    if c.gpu {
+        cfg.repack = Repack::Off;
     }
+    cfg.prepare_model(&mut model);
     let n_ctx = cfg.n_ctx.min(model.cfg.ctx_train).max(16);
     let backend: Box<dyn rie_core::Backend> = if c.gpu {
         #[cfg(feature = "gpu")]
@@ -372,6 +400,9 @@ fn build_engine(c: &Common, gguf: Arc<GgufFile>) -> Result<Engine, Box<dyn std::
     } else {
         let mut b = CpuBackend::with_kv_type(model.clone(), make_pool(&cfg), n_ctx, cfg.batch(), cfg.kv_type);
         cfg.apply_streaming(&mut b);
+        if cfg.repeat_layers.is_some() {
+            b.set_layer_order(&cfg.layer_order(model.layers.len()))?;
+        }
         Box::new(b)
     };
     let mut e = Engine::with_backend(model, tok, backend);
@@ -667,6 +698,10 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!("wrote {}: feed-forward compute per token is now {used}/{final_experts} of the experts", output.display());
         }
+        Cmd::Layers { common, file, windows } => {
+            let mut e = build_engine(&common, open_model(&common)?)?;
+            find_repeats(&mut e, &std::fs::read_to_string(file)?, windows)?;
+        }
         Cmd::Perplexity { common, file, windows } => {
             let mut e = build_engine(&common, open_model(&common)?)?;
             let text = std::fs::read_to_string(file)?;
@@ -676,6 +711,72 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let _ = Duration::ZERO;
+    Ok(())
+}
+
+/// `A-B` or `A` (run twice), optionally followed by `xN`.
+fn parse_repeat(s: &str) -> Result<(usize, usize, usize), String> {
+    let (range, times) = s.split_once('x').unwrap_or((s, "2"));
+    let (a, b) = range.split_once('-').unwrap_or((range, range));
+    match (a.parse(), b.parse(), times.parse()) {
+        (Ok(a), Ok(b), Ok(n)) if a <= b && n > 0 => Ok((a, b, n)),
+        _ => Err("use FIRST-LAST or FIRST-LASTxTIMES, e.g. 12-15x2".into()),
+    }
+}
+
+/// Which layers predict better when run twice? (`rie layers`)
+fn find_repeats(e: &mut Engine, text: &str, windows: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let n = e.model.layers.len();
+    let mut mid = text.len() / 2;
+    while !text.is_char_boundary(mid) {
+        mid += 1;
+    }
+    let (tune, check) = text.split_at(mid);
+    let mut score = |block: Option<(usize, usize)>, text: &str| -> rie_core::Result<f64> {
+        let cfg = EngineConfig { repeat_layers: block.map(|(a, b)| (a, b, 2)), ..Default::default() };
+        e.set_layer_order(&cfg.layer_order(n))?;
+        e.perplexity(text, windows)
+    };
+    let base = score(None, tune)?;
+    println!("perplexity with every layer once: {base:.3}");
+    let mut tried: Vec<((usize, usize), f64)> = Vec::new();
+    for l in 0..n {
+        tried.push(((l, l), score(Some((l, l)), tune)?));
+    }
+    tried.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // grow blocks around the best single layers
+    let seeds: Vec<usize> = tried.iter().take(3).map(|t| t.0 .0).collect();
+    for l in seeds {
+        for len in [2, 4] {
+            let a = l.saturating_sub(len / 2);
+            let block = (a, (a + len - 1).min(n - 1));
+            if !tried.iter().any(|t| t.0 == block) {
+                tried.push((block, score(Some(block), tune)?));
+            }
+        }
+    }
+    tried.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let base_check = score(None, check)?;
+    println!("{:>9} {:>10} {:>8} {:>16}", "layers", "first half", "change", "second half");
+    let mut best = None;
+    for &((a, b), p) in tried.iter().take(3) {
+        let c = score(Some((a, b)), check)?;
+        println!(
+            "{:>9} {p:>10.3} {:>7.1}% {c:>8.3} ({:+.1}%)",
+            format!("{a}-{b}"),
+            100.0 * (p / base - 1.0),
+            100.0 * (c / base_check - 1.0)
+        );
+        if p < base * 0.97 && c < base_check * 0.97 && best.is_none() {
+            best = Some((a, b));
+        }
+    }
+    let worst = tried.last().unwrap();
+    println!("worst: {}-{} ({:+.0}%)", worst.0 .0, worst.0 .1, 100.0 * (worst.1 / base - 1.0));
+    match best {
+        Some((a, b)) => println!("both halves improve: --repeat-layers {a}-{b} may help; confirm with `rie perplexity` on other texts"),
+        None => println!("no block improves both halves by 3%: run every layer once"),
+    }
     Ok(())
 }
 
@@ -691,6 +792,17 @@ fn parse_type(s: &str) -> Result<GgmlType, String> {
         GgmlType::Q4_K,
         GgmlType::Q5_K,
         GgmlType::Q6_K,
+        GgmlType::Q2_K,
+        GgmlType::Q3_K,
+        GgmlType::IQ1_S,
+        GgmlType::IQ1_M,
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ2_S,
+        GgmlType::IQ3_XXS,
+        GgmlType::IQ3_S,
+        GgmlType::IQ4_NL,
+        GgmlType::IQ4_XS,
     ] {
         if t.name() == up {
             return Ok(t);

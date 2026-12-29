@@ -99,12 +99,22 @@ impl CpuTopology {
         }
     }
 
-    /// Default thread count: the performance cores, capped at 8 — beyond that LPDDR5X
-    /// bandwidth is saturated during token generation and extra threads only add heat.
+    /// Default thread count for generation: the performance cores, capped at 8, where the
+    /// memory bandwidth of phones and laptops is saturated. Only a starting point: the pool
+    /// tunes the count while generating (servers with more memory channels go higher).
     pub fn recommended_threads(&self) -> usize {
         // never more than the CPUs the process may actually use (affinity and container
         // CPU quotas, as reported by `available_parallelism`)
         self.performance_cores().len().min(self.n_logical).clamp(1, 8)
+    }
+
+    /// Default thread count for prompt processing, which is compute-bound: every physical
+    /// core, on phones only the performance cores (heat and battery).
+    pub fn batch_threads(&self) -> usize {
+        let perf = self.performance_cores().len();
+        let all: usize = self.clusters.iter().map(|c| c.cores.len()).sum();
+        let phone = cfg!(any(target_os = "android", target_os = "ios"));
+        (if phone { perf.min(8) } else { all }).clamp(1, self.n_logical.max(1))
     }
 
     /// Whether explicit core pinning is possible on this OS.
@@ -182,6 +192,19 @@ pub fn uarch_from_midr(midr: u64) -> Option<&'static str> {
         (0x61, _) => "Apple",
         _ => return None,
     })
+}
+
+/// Keep the first usable logical CPU of every physical core.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+fn one_per_core(ids: &[usize], siblings: impl Fn(usize) -> Option<Vec<usize>>) -> Vec<usize> {
+    let mut keep: Vec<usize> = Vec::new();
+    for &id in ids {
+        let taken = siblings(id).is_some_and(|s| s.iter().any(|x| *x != id && keep.contains(x)));
+        if !taken {
+            keep.push(id);
+        }
+    }
+    keep
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -266,6 +289,10 @@ mod linux {
         if ids.is_empty() {
             return None;
         }
+        // SMT siblings share one core's SIMD units: count each physical core once
+        let ids = one_per_core(&ids, |id| {
+            fs::read_to_string(format!("/sys/devices/system/cpu/cpu{id}/topology/thread_siblings_list")).map(|s| parse_range(&s)).ok()
+        });
         let mut cores = Vec::new();
         for id in ids {
             let base = format!("/sys/devices/system/cpu/cpu{id}");
@@ -489,6 +516,18 @@ pub fn boost_current_thread() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smt_siblings_count_once() {
+        // typical cloud VM: 8 vCPUs, 4 cores, siblings (0,1) (2,3) ...
+        let pairs = |id: usize| Some(vec![id & !1, id | 1]);
+        assert_eq!(one_per_core(&[0, 1, 2, 3, 4, 5, 6, 7], pairs), vec![0, 2, 4, 6]);
+        // bare-metal numbering: siblings (0,4) (1,5) ...
+        assert_eq!(one_per_core(&[0, 1, 2, 3, 4, 5, 6, 7], |id| Some(vec![id % 4, id % 4 + 4])), vec![0, 1, 2, 3]);
+        // affinity mask leaves only the second sibling of a core
+        assert_eq!(one_per_core(&[1, 2, 3], pairs), vec![1, 2]);
+        assert_eq!(one_per_core(&[0, 1], |_| None), vec![0, 1]);
+    }
 
     #[test]
     fn classify_snapdragon_8_gen3() {

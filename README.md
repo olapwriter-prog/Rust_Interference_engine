@@ -19,7 +19,9 @@ rie device                                      # SoC clusters, SIMD features, G
 | Matrix multiplies dominate, and phones have int8 dot-product hardware | Weights stay in their ggml block format; activations are quantized to int8 on the fly. Inner loops use **`SDOT`** (Armv8.2 dotprod) and **`SMMLA`** (Armv8.6 i8mm, 2×2 register tiles), detected **at runtime**, so one binary runs the best kernels on every phone, with plain-NEON and scalar fallbacks. |
 | Mixed core types (big.LITTLE / DynamIQ) | Reads `/sys` cluster frequencies, `cpu_capacity` and MIDR registers (Cortex-A5xx/A7xx/X-series, Oryon, …), uses **only performance cores** by default, **pins** worker threads to them, and hands out work **dynamically** so faster cores do more of it. Sets QoS *user-interactive* on iOS. |
 | Hundreds of small parallel regions per token | Custom fork/join pool: workers spin briefly between jobs (sub-µs hand-off) and then sleep on a condvar, so idle phones don't burn battery. Q/K/V and gate/up matmuls each run in a single parallel region. |
-| Prompt processing (prefill) is compute-bound | Batched forward pass: each weight block is unpacked once and reused for 4 tokens (dotprod/AVX2) or 2×2 tiles (i8mm). |
+| Prompt processing (prefill) is compute-bound | Batched forward pass: each weight block is unpacked once and reused for 4 tokens (dotprod/AVX2) or for 8 tokens in 2-row `SMMLA` tiles (i8mm, every int8 format except Q4_1/Q5_1). |
+| Prompts want every core, generation does not | Prompts run on all cores (phones: performance cores). For generation the engine times the first tokens and settles on the fastest thread count for this model and machine. `-t N` fixes both. |
+| Laptops without a GPU run 2- and 3-bit files | IQ1/IQ2/IQ3/Q3_K weights are **repacked losslessly** at load into 4-bit table codes that one byte shuffle decodes (`--repack auto`: only if the copy fits in half of the available RAM). Otherwise the original blocks run on SIMD kernels. |
 | Limited RAM, apps get killed | Zero-copy **mmap** of the GGUF file (the OS can page weights in and out), optional `mlock`, **f16, 8-bit or 4-bit TurboQuant KV cache**, **ring-buffer KV for sliding-window layers** (Gemma 2/3 keep only `window + batch` positions there), and **layer streaming** (`--stream`) for models larger than free RAM. |
 | Long contexts eat RAM and bandwidth | **TurboQuant KV cache** (`--kv turbo4`, [details](docs/turboquant.md)): values are rotated by a random Hadamard transform, centred and stored as 4-bit Lloyd–Max codes; keys stay 8-bit. The cache is 2.5× smaller than f16, perplexity +3.6% on Qwen2.5-0.5B, and 14% faster at a 3k context. Attention never decompresses the cache (int8 byte-shuffle kernels: NEON `tbl`, AVX2 `pshufb`). |
 | Big models | `rie quantize` (F32/F16 → 4-bit) and `rie moefy` (dense → mixture of experts with a calibrated router: only the top-k experts run per token). |
@@ -68,8 +70,25 @@ tower are skipped (no speculative decoding, text only). `tests/qwen4exp.rs` chec
 against an independent implementation of llama.cpp's `qwen4exp` graph.
 
 **Quantizations:** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K
-(so Q4_K_M, Q5_K_M, Q6_K and Q8_0 files all work), plus F8_E4M3 tables. Fast int8 SIMD paths exist for Q4_0, Q4_1,
-Q5_0, Q5_1, Q8_0, Q4_K, Q5_K and Q6_K; Q2_K/Q3_K use a generic path.
+(so Q4_K_M, Q5_K_M, Q6_K and Q8_0 files all work), IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
+IQ4_NL and IQ4_XS (so IQ2_M, IQ3_M and Unsloth's UD-IQ files), plus F8_E4M3 tables. On ARM every int8 format
+has SIMD kernels; on x86 all but Q4_1 and Q5_1 have AVX2 kernels.
+
+### Measured on an Apple M4 (4 P + 6 E cores, 16 GB, CPU only)
+
+Tokens per second, prompt / generation, best of two or more runs of `rie bench`, default threads:
+
+| Model | Before | Now |
+|---|---|---|
+| Qwen3-4B IQ2_M | not supported | 128 / 32 (`--repack off`: 78 / 13) |
+| Qwen2.5-1.5B shape, Q3_K | 3 / 3 | 339 / 77 |
+| Qwen2.5-1.5B shape, Q2_K | 4 / 4 | 301 / 77 |
+| Qwen2.5-1.5B shape, Q4_K | 116 / 68 | 293 / 81 |
+| Qwen2.5-1.5B shape, Q5_K | 80 / 58 | 280 / 69 |
+| Qwen2.5-1.5B shape, Q6_K | 125 / 52 | 314 / 65 |
+| SmolLM2-360M Q4_K_M | 252 / 169 | 941 / 190 |
+
+llama.cpp (build 8960, CPU only) reaches 72 / 14 on the same IQ2_M file with its best thread count.
 
 **Tokenizers:** SentencePiece-BPE (`llama`) and byte-level BPE (`gpt2`) with the Llama-3,
 Qwen2, Qwen3.5/Qwen4, GPT-2, SmolLM and GPT-4o pre-tokenizers. **Chat templates:** Llama 3, ChatML (Qwen,
@@ -239,7 +258,9 @@ engine.chat(&[Message::new(Role::User, "Hello")], &GenerateParams::default(), |t
 
 | Option | Default | Notes |
 |---|---|---|
-| `--threads` / `n_threads` | number of performance cores (max 8) | Token generation is limited by memory bandwidth; 4–6 threads is often the sweet spot. Try `rie bench -t N`. |
+| `--threads` / `n_threads` | all cores for prompts, tuned for generation | Fixes the count for both. `--threads-batch` sets prompts alone. |
+| `--repack auto\|on\|off` | auto | Low-bit weights in RAM as 4-bit table codes: same results, faster, about 4.75 bits per weight of extra memory |
+| `--repeat-layers A-B` | off | Run a block of layers twice per token. `rie layers -m MODEL -f TEXT` searches for blocks that help. None did on SmolLM2-360M or Qwen3-4B: an apparent 1.8% gain became a 0.4–2.8% loss on longer texts |
 | `--ctx` | 4096 | KV memory = 2 × layers × kv_heads × head_dim × ctx × 2 bytes |
 | `--batch` | 64 | Prompt chunk size; larger is faster prefill but uses more scratch memory |
 | `--kv q8_0` | f16 | 8-bit KV cache: ~47% less KV memory (logits within ~2% of f16) |
@@ -281,8 +302,7 @@ cargo test -p rie-core --target aarch64-unknown-linux-gnu   # needs qemu-user + 
   the C/Kotlin/Swift API falls back to the CPU). Each token is routed to its top-k experts,
   and during prompt processing tokens are grouped by expert.
 * Not supported yet: gpt-oss and DeepSeek-style MoE, vision/audio towers, YaRN beyond the
-  trained context, IQ*/TQ* quantizations (for Qwen4 use the Q4_K_M/Q6_K/Q8_0 files, not
-  UD-IQ4_XS), Hadamard-folded (`prism.hadamard`) files, speculative decoding including
+  trained context, TQ* quantizations, Hadamard-folded (`prism.hadamard`) files, speculative decoding including
   Qwen4's MTP drafter, SME2 kernels (Armv9.2: Dimensity 9500, 8 Elite Gen 5, Apple M4/A19).
 * When the context fills up during generation, the oldest half of the conversation (after
   `n_keep` tokens) is dropped and the rest is re-evaluated, so generation continues
