@@ -9,6 +9,8 @@ const LLAMA3: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])
 const QWEN2: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 const GPT4O: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Mistral's Tekken (Nemo, Ministral, Mistral Small 3): numbers split into single digits.
+const TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const DIGITS: &str = r"\p{N}";
 /// llama.cpp `LLAMA_VOCAB_PRE_TYPE_QWEN35` (Qwen3.5 and Qwen4).
 const QWEN35: &str =
@@ -52,7 +54,8 @@ impl Bpe {
             }
         }
         let pats: Vec<&str> = match pre {
-            "llama3" | "llama-bpe" | "llama-v3" | "smaug-bpe" | "falcon3" | "pixtral" => vec![LLAMA3],
+            "llama3" | "llama-bpe" | "llama-v3" | "smaug-bpe" | "falcon3" => vec![LLAMA3],
+            "tekken" | "pixtral" => vec![TEKKEN],
             "qwen2" | "deepseek-r1-qwen" | "megrez" | "hunyuan" => vec![QWEN2],
             "qwen35" | "qwen4" => vec![QWEN35],
             "smollm" | "starcoder" | "refact" | "codeshell" | "exaone" | "minerva-7b" | "command-r" => vec![DIGITS, GPT2],
@@ -163,5 +166,15 @@ mod tests {
             bpe.encode("I'M ready 123 x!!\n", &vocab, &mut out);
             assert_eq!(out, vec![0, 1, 2, 3, 4, 5, 6, 7, 8], "{pre}");
         }
+    }
+
+    #[test]
+    fn tekken_splits_numbers_into_digits() {
+        let pieces = ["Hello", "'s", "\u{120}", "1", "2", "3", "World"];
+        let vocab: HashMap<String, u32> = pieces.iter().enumerate().map(|(i, p)| (p.to_string(), i as u32)).collect();
+        let bpe = Bpe::new(&[], "tekken").unwrap();
+        let mut out = Vec::new();
+        bpe.encode("Hello's 123HelloWorld", &vocab, &mut out);
+        assert_eq!(out, vec![0, 1, 2, 3, 4, 5, 0, 6]);
     }
 }
