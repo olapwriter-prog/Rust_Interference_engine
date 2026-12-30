@@ -1,0 +1,63 @@
+//! Forward pass against Hugging Face `transformers` on tiny random models.
+//!
+//! `tests/data/*.gguf` and their `.tokens` / `.logits` were written by
+//! `scripts/hf_parity/{gpt_oss,muse}.py`: a small random model built with the official
+//! modeling code, its logits for 24 tokens, and the same weights under llama.cpp's tensor
+//! names and conversion rules. The engine's f16 KV cache and int8 activations (for the
+//! MXFP4 experts) leave a small error; a wrong formula shows up orders of magnitude above it.
+
+use rie_core::gguf::GgufFile;
+use rie_core::model::{cpu::CpuBackend, Backend, Model};
+use rie_core::threadpool::{PoolConfig, ThreadPool};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn data(name: &str) -> String {
+    format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn words(path: &str) -> Vec<[u8; 4]> {
+    std::fs::read(path).unwrap().chunks_exact(4).map(|c| c.try_into().unwrap()).collect()
+}
+
+/// Worst relative error (vs the row's largest reference logit) over all tokens, for several
+/// batch splits; also checks that the top-1 token agrees everywhere.
+fn check(name: &str, tol: f32) {
+    let path = data(name);
+    let tokens: Vec<u32> = words(&format!("{path}.tokens")).into_iter().map(|b| i32::from_le_bytes(b) as u32).collect();
+    let want: Vec<f32> = words(&format!("{path}.logits")).into_iter().map(f32::from_le_bytes).collect();
+    let model = Arc::new(Model::load(Arc::new(GgufFile::open(&path).unwrap())).unwrap());
+    let (n, nv) = (tokens.len(), model.cfg.n_vocab);
+    assert_eq!(want.len(), n * nv);
+    let pool = Arc::new(ThreadPool::new(PoolConfig { n_threads: 2, cores: vec![], spin: Duration::from_micros(20) }));
+    let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+    for batch in [n, 1, 5] {
+        let mut be = CpuBackend::new(model.clone(), pool.clone(), n + 8, batch);
+        let mut got = vec![0.0; n * nv];
+        for s in (0..n).step_by(batch) {
+            let e = (s + batch).min(n);
+            be.forward(&tokens[s..e], s, true, &mut got[s * nv..e * nv]).unwrap();
+        }
+        for t in 0..n {
+            let (g, w) = (&got[t * nv..(t + 1) * nv], &want[t * nv..(t + 1) * nv]);
+            let scale = w.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let err = g.iter().zip(w).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) / scale;
+            assert!(err < tol, "{name} batch {batch} token {t}: rel err {err:.2e}");
+            assert_eq!(argmax(g), argmax(w), "{name} batch {batch} token {t}: top-1");
+        }
+    }
+}
+
+/// gpt-oss: MXFP4 experts with biases, clamped SwiGLU, softmax-after-top-k routing,
+/// attention sinks, q/k/v/o biases, alternating 8-token sliding window, YaRN RoPE.
+#[test]
+fn gpt_oss_matches_transformers() {
+    check("goss_mx.gguf", 3e-2);
+}
+
+/// Muse Glimmer: 3 sliding RoPE layers per global NoPE layer, sigmoid attention gate,
+/// normalized embeddings, 1e-8 post-norms, logit multiplier and softcap.
+#[test]
+fn muse_glimmer_matches_transformers() {
+    check("muse.gguf", 1.5e-2);
+}

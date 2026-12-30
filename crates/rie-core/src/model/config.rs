@@ -30,6 +30,15 @@ pub enum Arch {
     /// gated full attention with QSA sparse selection, hyper-connections in place of the
     /// layer norms, and PLE n-gram hash embeddings.
     Qwen4Exp,
+    /// OpenAI gpt-oss (llama.cpp `gpt-oss`): alternating 128-token sliding-window and full
+    /// attention with per-head attention sinks, YaRN RoPE, biases on the attention and
+    /// expert projections, and a clamped SwiGLU in MXFP4 experts.
+    GptOss,
+    /// Meta Muse Glimmer 1.5 text model (llama.cpp `muse-glimmer`): three sliding-window
+    /// layers with RoPE for every global layer without (NoPE), a sigmoid output gate on
+    /// the attention, a weightless norm on the embeddings, tight post-norms, and a logit
+    /// multiplier before the final softcap.
+    MuseGlimmer,
 }
 
 impl Arch {
@@ -48,6 +57,8 @@ impl Arch {
             "qwen35" => Arch::Qwen35,
             "qwen35moe" => Arch::Qwen35Moe,
             "qwen4exp" => Arch::Qwen4Exp,
+            "gpt-oss" => Arch::GptOss,
+            "muse-glimmer" => Arch::MuseGlimmer,
             _ => return None,
         })
     }
@@ -67,6 +78,8 @@ impl Arch {
             "qwen35",
             "qwen35moe",
             "qwen4exp",
+            "gpt-oss",
+            "muse-glimmer",
         ]
     }
 }
@@ -188,6 +201,38 @@ impl PleConfig {
 pub enum Activation {
     Silu,
     GeluTanh,
+    /// gpt-oss: `x = min(gate, 7)`, `y = clamp(up, -7, 7)`, `x·σ(1.702·x)·(y + 1)`.
+    SwigluOai,
+}
+
+/// gpt-oss clamped SwiGLU constants (llama.cpp hardcodes them too).
+pub const SWIGLU_OAI_ALPHA: f32 = 1.702;
+pub const SWIGLU_OAI_LIMIT: f32 = 7.0;
+
+/// How router logits become expert weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoeGating {
+    /// Softmax over all experts, top-k by probability (Mixtral, Qwen).
+    Softmax,
+    /// Top-k by logit, then a softmax over the selected logits (gpt-oss).
+    SoftmaxWeight,
+}
+
+/// YaRN RoPE scaling (llama.cpp `rope_yarn`, Hugging Face `_compute_yarn_parameters`):
+/// high-frequency pairs keep their frequency, low-frequency pairs are interpolated by
+/// `factor`, with a linear ramp between, and cos/sin are scaled by `mscale`. This changes
+/// the rotation at every position, not only beyond the original context.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct YarnConfig {
+    pub factor: f32,
+    pub orig_ctx: usize,
+    pub beta_fast: f32,
+    pub beta_slow: f32,
+    /// Round the correction range outwards (`rope.scaling.yarn_truncate`, default true).
+    pub truncate: bool,
+    pub ext_factor: f32,
+    /// Magnitude scale of cos/sin.
+    pub mscale: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +258,9 @@ pub struct ModelConfig {
     /// Interleaved M-RoPE sections (Qwen4), applied to text positions.
     pub rope_sections: Option<[usize; 4]>,
     pub act: Activation,
+    /// YaRN RoPE scaling, when the file asks for it.
+    pub yarn: Option<YarnConfig>,
+    pub moe_gating: MoeGating,
     pub embd_scale: f32,
     pub attn_scale: f32,
     pub residual_scale: f32,
@@ -223,6 +271,17 @@ pub struct ModelConfig {
     pub swa_window: usize,
     /// Every `swa_pattern`-th layer is global, the rest use the sliding window.
     pub swa_pattern: usize,
+    /// Per-layer sliding-window mask (`attention.sliding_window_pattern`), overriding
+    /// `swa_pattern` when the file has it.
+    pub swa_layers: Option<Vec<bool>>,
+    /// RoPE only on sliding-window layers; global layers have no positions (Muse Glimmer).
+    pub rope_swa_only: bool,
+    /// RMS-normalize the token embeddings without a weight (Muse Glimmer).
+    pub embd_norm: bool,
+    /// Epsilon of the post-attention / post-FFN norms (Muse Glimmer: 1e-8).
+    pub post_norm_eps: f32,
+    /// Logits are multiplied by this before the softcap (Muse Glimmer `output_multiplier`).
+    pub logit_mult: f32,
     /// Mixture of experts: number of experts (0 = dense model).
     pub n_expert: usize,
     /// Experts evaluated per token.
@@ -256,6 +315,9 @@ impl ModelConfig {
         self.n_head_kv * self.head_dim
     }
     pub fn is_swa(&self, layer: usize) -> bool {
+        if let Some(v) = &self.swa_layers {
+            return self.swa_window > 0 && v.get(layer).copied().unwrap_or(false);
+        }
         self.swa_window > 0 && self.swa_pattern > 0 && (layer % self.swa_pattern) < self.swa_pattern - 1
     }
 
@@ -300,6 +362,7 @@ impl ModelConfig {
         let rope_dim = g.get_u64(&key("rope.dimension_count")).map(|v| v as usize).unwrap_or(head_dim);
         let rope_base = g.get_f32(&key("rope.freq_base")).unwrap_or(10000.0);
         let mut rope_freq_scale = 1.0;
+        let mut yarn = None;
         match g.get_str(&key("rope.scaling.type")) {
             Some("linear") => {
                 if let Some(f) = g.get_f32(&key("rope.scaling.factor")) {
@@ -309,8 +372,25 @@ impl ModelConfig {
                 }
             }
             Some("yarn") => {
-                // YaRN only matters beyond the original training context; we run at
-                // ≤ original context on mobile, where YaRN reduces to plain RoPE.
+                let factor = g.get_f32(&key("rope.scaling.factor")).unwrap_or(1.0);
+                let ext_factor = g.get_f32(&key("rope.scaling.yarn_ext_factor")).filter(|&v| v >= 0.0).unwrap_or(1.0);
+                if factor > 1.0 && ext_factor != 0.0 {
+                    let get_mscale = |s: f32, m: f32| if s <= 1.0 { 1.0 } else { 0.1 * m * s.ln() + 1.0 };
+                    // llama.cpp: the attention factor (with the DeepSeek log multiplier) times
+                    // the rope kernel's own 1 + 0.1·ln(factor), which the context setup divides out
+                    let log_mul = g.get_f32(&key("rope.scaling.yarn_log_multiplier")).unwrap_or(0.0);
+                    let attn = if log_mul != 0.0 { get_mscale(factor, 1.0) / get_mscale(factor, log_mul) } else { get_mscale(factor, 1.0) };
+                    let mscale = attn * g.get_f32(&key("rope.scaling.attn_factor")).unwrap_or(1.0);
+                    yarn = Some(YarnConfig {
+                        factor,
+                        orig_ctx: g.get_u64(&key("rope.scaling.original_context_length")).map(|v| v as usize).unwrap_or(ctx_train),
+                        beta_fast: g.get_f32(&key("rope.scaling.yarn_beta_fast")).unwrap_or(32.0),
+                        beta_slow: g.get_f32(&key("rope.scaling.yarn_beta_slow")).unwrap_or(1.0),
+                        truncate: g.get_bool(&key("rope.scaling.yarn_truncate")).unwrap_or(true),
+                        ext_factor,
+                        mscale,
+                    });
+                }
             }
             _ => {}
         }
@@ -333,6 +413,7 @@ impl ModelConfig {
                 | Arch::Qwen35
                 | Arch::Qwen35Moe
                 | Arch::Qwen4Exp
+                | Arch::GptOss
         );
         let qwen4 = arch == Arch::Qwen4Exp;
         let hybrid = matches!(arch, Arch::Qwen35 | Arch::Qwen35Moe | Arch::Qwen4Exp);
@@ -367,7 +448,7 @@ impl ModelConfig {
         let n_ff_exp = g.get_u64(&key("expert_feed_forward_length")).map(|v| v as usize).unwrap_or(n_ff);
         // Qwen3-MoE and Mixtral renormalize the top-k weights; Qwen2-MoE does not. Qwen4
         // always does (llama.cpp hardcodes it).
-        let expert_norm_topk = qwen4 || g.get_bool(&key("expert_weights_norm")).unwrap_or(arch != Arch::Qwen2Moe);
+        let expert_norm_topk = arch != Arch::GptOss && (qwen4 || g.get_bool(&key("expert_weights_norm")).unwrap_or(arch != Arch::Qwen2Moe));
         let (hc, qsa, ple) = if qwen4 { qwen4_parts(g, &key, n_embd, n_layer, &layer_is_linear)? } else { (None, None, None) };
         let rope_sections = match g.get_arr(&key("rope.dimension_sections")) {
             Some(a) if qwen4 => {
@@ -380,7 +461,15 @@ impl ModelConfig {
             _ => None,
         };
         let gemma = matches!(arch, Arch::Gemma | Arch::Gemma2 | Arch::Gemma3);
-        let act = if gemma { Activation::GeluTanh } else { Activation::Silu };
+        let gpt_oss = arch == Arch::GptOss;
+        let act = if gemma {
+            Activation::GeluTanh
+        } else if gpt_oss {
+            Activation::SwigluOai
+        } else {
+            Activation::Silu
+        };
+        let moe_gating = if gpt_oss { MoeGating::SoftmaxWeight } else { MoeGating::Softmax };
         let mut embd_scale = if gemma { (n_embd as f32).sqrt() } else { 1.0 };
         let mut attn_scale = 1.0 / (head_dim as f32).sqrt();
         let mut residual_scale = 1.0;
@@ -390,6 +479,10 @@ impl ModelConfig {
         let mut swa_window = 0;
         let mut swa_pattern = 0;
         let mut rope_base_swa = None;
+        let mut rope_swa_only = false;
+        let mut embd_norm = false;
+        let mut post_norm_eps = rms_eps;
+        let mut logit_mult = 1.0;
         match arch {
             Arch::Gemma2 => {
                 attn_softcap = Some(g.get_f32(&key("attn_logit_softcapping")).unwrap_or(50.0));
@@ -410,6 +503,21 @@ impl ModelConfig {
                 final_softcap = g.get_f32(&key("final_logit_softcapping"));
                 attn_softcap = g.get_f32(&key("attn_logit_softcapping"));
             }
+            Arch::GptOss => {
+                swa_window = g.get_u64(&key("attention.sliding_window")).unwrap_or(128) as usize;
+                swa_pattern = 2;
+                rope_base_swa = g.get_f32(&key("rope.freq_base_swa"));
+            }
+            Arch::MuseGlimmer => {
+                swa_window = g.get_u64(&key("attention.sliding_window")).unwrap_or(2048) as usize;
+                swa_pattern = 4;
+                rope_base_swa = g.get_f32(&key("rope.freq_base_swa"));
+                rope_swa_only = true;
+                embd_norm = true;
+                post_norm_eps = 1e-8;
+                logit_mult = g.get_f32(&key("logit_scale")).unwrap_or(1.0);
+                final_softcap = g.get_f32(&key("final_logit_softcapping"));
+            }
             Arch::Granite => {
                 embd_scale = g.get_f32(&key("embedding_scale")).unwrap_or(1.0);
                 residual_scale = g.get_f32(&key("residual_scale")).unwrap_or(1.0);
@@ -420,6 +528,16 @@ impl ModelConfig {
             }
             _ => {}
         }
+        let swa_layers = match g.get_arr(&key("attention.sliding_window_pattern")) {
+            Some(a) if a.len() >= n_layer => Some(
+                a.iter()
+                    .take(n_layer)
+                    .map(|v| v.as_bool().or_else(|| v.as_u64().map(|x| x != 0)))
+                    .collect::<Option<Vec<bool>>>()
+                    .ok_or_else(|| Error::Format("attention.sliding_window_pattern must hold booleans".into()))?,
+            ),
+            _ => None,
+        };
         if n_head % n_head_kv != 0 {
             bail!(Format, "n_head {n_head} not divisible by n_head_kv {n_head_kv}");
         }
@@ -446,6 +564,8 @@ impl ModelConfig {
             rope_base_swa,
             rope_sections,
             act,
+            yarn,
+            moe_gating,
             embd_scale,
             attn_scale,
             residual_scale,
@@ -454,6 +574,11 @@ impl ModelConfig {
             final_softcap,
             swa_window,
             swa_pattern,
+            swa_layers,
+            rope_swa_only,
+            embd_norm,
+            post_norm_eps,
+            logit_mult,
             n_expert,
             n_expert_used,
             n_ff_exp,

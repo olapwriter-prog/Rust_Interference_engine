@@ -1,6 +1,6 @@
 //! CPU backend: batched transformer forward pass with an f16, Q8_0 or TurboQuant-4 KV cache.
 
-use super::{Activation, Backend, DeltaLayerWeights, DenseFfn, Ffn, HcWeights, Model, MoeFfn, PleWeights, QsaWeights};
+use super::{Activation, Backend, DeltaLayerWeights, DenseFfn, Ffn, FfnBias, HcWeights, Model, MoeFfn, MoeGating, PleWeights, QsaWeights};
 use crate::error::{bail, Result};
 use crate::kernels::matmul::{formats_for, matmul, matmul_multi, MatmulJob, QuantActs, SyncPtr};
 use crate::kernels::{axpy_f16, dot_f16_f32, dot_f32, f32_to_f16_slice, fp16_to_f32, vec_dot, ActRow};
@@ -256,7 +256,16 @@ impl CpuBackend {
         if let Some(sec) = c.rope_sections {
             rope_global.set_imrope_sections(sec);
         }
-        let rope_swa = c.rope_base_swa.map(|b| Rope::new(c.rope_dim, c.rope_neox, b, 1.0, None));
+        if let Some(y) = &c.yarn {
+            rope_global.set_yarn(c.rope_base, y);
+        }
+        let rope_swa = c.rope_base_swa.map(|b| {
+            let mut r = Rope::new(c.rope_dim, c.rope_neox, b, 1.0, None);
+            if let (Some(y), crate::model::Arch::GptOss) = (&c.yarn, c.arch) {
+                r.set_yarn(b, y);
+            }
+            r
+        });
         let half = c.rope_dim / 2;
         let nt = pool.n_threads();
         // largest feed-forward hidden size across dense, expert and shared-expert blocks
@@ -273,7 +282,7 @@ impl CpuBackend {
             x: vec![0.0; max_batch * c.n_embd * n_hc],
             xn: vec![0.0; max_batch * c.n_embd],
             q: vec![0.0; q_alloc],
-            q_gate: vec![0.0; if c.attn_output_gate { max_batch * c.q_dim() } else { 0 }],
+            q_gate: vec![0.0; if c.attn_output_gate || model.layers.iter().any(|l| l.wgate.is_some()) { max_batch * c.q_dim() } else { 0 }],
             k: vec![0.0; max_batch * c.kv_dim()],
             v: vec![0.0; max_batch * c.kv_dim()],
             att: vec![0.0; max_batch * c.q_dim()],
@@ -455,6 +464,9 @@ impl CpuBackend {
             if c.embd_scale != 1.0 {
                 row.iter_mut().for_each(|v| *v *= c.embd_scale);
             }
+            if c.embd_norm {
+                rmsnorm_noweight(row, c.rms_eps);
+            }
         }
         // RoPE tables for this batch.
         for t in 0..n {
@@ -503,7 +515,7 @@ impl CpuBackend {
             }
             if let Some(w) = &lw.post_attn_norm {
                 for t in 0..n {
-                    rmsnorm_inplace(&mut self.o[t * e..(t + 1) * e], w, c.rms_eps);
+                    rmsnorm_inplace(&mut self.o[t * e..(t + 1) * e], w, c.post_norm_eps);
                 }
             }
             residual_add(&mut self.x[..n * e], &self.o[..n * e], c.residual_scale);
@@ -528,6 +540,7 @@ impl CpuBackend {
                     layer_lora.and_then(|ll| ll.ffn_gate.as_ref()),
                     layer_lora.and_then(|ll| ll.ffn_up.as_ref()),
                     layer_lora.and_then(|ll| ll.ffn_down.as_ref()),
+                    FfnBias::default(),
                 ),
                 Ffn::Moe(m) => {
                     let es = self.expert_stream.clone();
@@ -558,7 +571,7 @@ impl CpuBackend {
             }
             if let Some(w) = &lw.post_ffn_norm {
                 for t in 0..n {
-                    rmsnorm_inplace(&mut self.o[t * e..(t + 1) * e], w, c.rms_eps);
+                    rmsnorm_inplace(&mut self.o[t * e..(t + 1) * e], w, c.post_norm_eps);
                 }
             }
             residual_add(&mut self.x[..n * e], &self.o[..n * e], c.residual_scale);
@@ -584,6 +597,9 @@ impl CpuBackend {
         matmul(pool, &self.acts, &out_w, &mut logits[..m * nv]);
         if c.logit_scale != 1.0 {
             logits[..m * nv].iter_mut().for_each(|v| *v /= c.logit_scale);
+        }
+        if c.logit_mult != 1.0 {
+            logits[..m * nv].iter_mut().for_each(|v| *v *= c.logit_mult);
         }
         if let Some(cap) = c.final_softcap {
             logits[..m * nv].iter_mut().for_each(|v| *v = cap * (*v / cap).tanh());
@@ -698,6 +714,7 @@ impl CpuBackend {
                     layer_lora.and_then(|ll| ll.ffn_gate.as_ref()),
                     layer_lora.and_then(|ll| ll.ffn_up.as_ref()),
                     layer_lora.and_then(|ll| ll.ffn_down.as_ref()),
+                    FfnBias::default(),
                 ),
                 Ffn::Moe(m) => {
                     let es = self.expert_stream.clone();
@@ -995,6 +1012,8 @@ impl CpuBackend {
             (Some(r), true) => (r, &self.cos_swa, &self.sin_swa),
             _ => (&self.rope_global, &self.cos, &self.sin),
         };
+        // Muse Glimmer: global layers have no positions
+        let use_rope = !(c.rope_swa_only && !swa);
         for t in 0..n {
             let (ct, st) = (&cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half]);
             for h in 0..c.n_head {
@@ -1002,7 +1021,9 @@ impl CpuBackend {
                 if let Some(w) = &lw.q_norm {
                     rmsnorm_inplace(qh, w, c.rms_eps);
                 }
-                rope.apply(qh, ct, st);
+                if use_rope {
+                    rope.apply(qh, ct, st);
+                }
                 qh.iter_mut().for_each(|v| *v *= c.attn_scale);
             }
             for h in 0..c.n_head_kv {
@@ -1010,7 +1031,9 @@ impl CpuBackend {
                 if let Some(w) = &lw.k_norm {
                     rmsnorm_inplace(kh, w, c.rms_eps);
                 }
-                rope.apply(kh, ct, st);
+                if use_rope {
+                    rope.apply(kh, ct, st);
+                }
             }
         }
         // Append K/V to the cache.
@@ -1082,6 +1105,7 @@ impl CpuBackend {
             pos0,
             window,
             c.attn_softcap,
+            lw.sinks.as_deref(),
             &self.q,
             &self.cache[il],
             &mut self.att,
@@ -1089,7 +1113,15 @@ impl CpuBackend {
             self.n_ctx,
             sel,
         );
-        if c.attn_output_gate {
+        if let Some(wg) = &lw.wgate {
+            // separate output gate from the block input (Muse Glimmer)
+            self.acts.prepare(pool, &self.xn, n, e, &formats_for(&[wg]));
+            matmul(pool, &self.acts, wg, &mut self.q_gate[..n * qd]);
+            if let (Some(la), Some(ll)) = (lora_ref, layer_lora) {
+                la.apply(ll.in_proj_z.as_ref(), &self.xn[..n * e], n, &mut self.q_gate[..n * qd]);
+            }
+        }
+        if c.attn_output_gate || lw.wgate.is_some() {
             for (a, &g) in self.att[..n * qd].iter_mut().zip(&self.q_gate[..n * qd]) {
                 *a *= 1.0 / (1.0 + (-g).exp());
             }
@@ -1098,6 +1130,9 @@ impl CpuBackend {
         matmul(pool, &self.acts, &lw.wo, &mut self.o[..n * e]);
         if let (Some(la), Some(ll)) = (lora_ref, layer_lora) {
             la.apply(ll.attn_output.as_ref(), &self.att[..n * qd], n, &mut self.o[..n * e]);
+        }
+        if let Some(b) = &lw.bo {
+            self.o[..n * e].chunks_exact_mut(e).for_each(|r| add_inplace(r, b));
         }
     }
 }
@@ -1144,6 +1179,7 @@ fn dense_ffn_triples(
     g_lora: Option<&LoraPair>,
     u_lora: Option<&LoraPair>,
     d_lora: Option<&LoraPair>,
+    bias: FfnBias<'_>,
 ) {
     let (e, ff) = (d.gate.cols, d.gate.rows);
     acts.prepare(pool, x, n, e, &formats_for(&[&d.gate, &d.up]));
@@ -1156,6 +1192,11 @@ fn dense_ffn_triples(
         la.apply(g_lora, x, n, &mut gate[..n * ff]);
         la.apply(u_lora, x, n, &mut up[..n * ff]);
     }
+    for (b, y) in [(bias.gate, &mut gate[..n * ff]), (bias.up, &mut up[..n * ff])] {
+        if let Some(b) = b {
+            y.chunks_exact_mut(ff).for_each(|r| add_inplace(r, b));
+        }
+    }
     {
         let gp = SyncPtr(gate.as_mut_ptr());
         let up = &*up;
@@ -1167,6 +1208,7 @@ fn dense_ffn_triples(
             match act {
                 Activation::Silu => g.iter_mut().zip(&up[s..end]).for_each(|(a, b)| *a = silu(*a) * b),
                 Activation::GeluTanh => g.iter_mut().zip(&up[s..end]).for_each(|(a, b)| *a = gelu_tanh(*a) * b),
+                Activation::SwigluOai => g.iter_mut().zip(&up[s..end]).for_each(|(a, b)| *a = swiglu_oai(*a, *b)),
             }
         });
     }
@@ -1175,6 +1217,18 @@ fn dense_ffn_triples(
     if let Some(la) = lora {
         la.apply(d_lora, &gate[..n * ff], n, &mut out[..n * e]);
     }
+    if let Some(b) = bias.down {
+        out[..n * e].chunks_exact_mut(e).for_each(|r| add_inplace(r, b));
+    }
+}
+
+/// gpt-oss clamped SwiGLU of one gate/up pair (ggml `swiglu_oai`).
+#[inline]
+pub fn swiglu_oai(g: f32, u: f32) -> f32 {
+    use crate::model::config::{SWIGLU_OAI_ALPHA, SWIGLU_OAI_LIMIT};
+    let x = g.min(SWIGLU_OAI_LIMIT);
+    let y = u.clamp(-SWIGLU_OAI_LIMIT, SWIGLU_OAI_LIMIT);
+    x / (1.0 + (SWIGLU_OAI_ALPHA * -x).exp()) * (y + 1.0)
 }
 
 /// The MoE layers `il + 1 ..= il + depth`, with their distance from `il`.
@@ -1455,17 +1509,16 @@ fn moe_ffn(
     let ne = m.router.rows;
     acts.prepare(pool, x, n, e, &formats_for(&[&m.router]));
     matmul(pool, acts, &m.router, &mut sc.logits[..n * ne]);
+    if let Some(b) = &m.router_bias {
+        sc.logits[..n * ne].chunks_exact_mut(ne).for_each(|r| add_inplace(r, b));
+    }
     // routing
     let mut assign: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
     let mut idx: Vec<usize> = (0..ne).collect();
     for t in 0..n {
         let l = &mut sc.logits[t * ne..(t + 1) * ne];
-        crate::ops::softmax(l);
-        idx.sort_unstable_by(|&a, &b| l[b].partial_cmp(&l[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
-        let top = &idx[..m.n_used];
-        let norm = if m.norm_topk { top.iter().map(|&i| l[i]).sum::<f32>() } else { 1.0 };
-        for &i in top {
-            assign[i].push((t, if m.unit_weights { 1.0 } else { l[i] / norm }));
+        for (i, w) in route(m, l, &mut idx) {
+            assign[i].push((t, w));
         }
     }
     let mut needed: Vec<usize> = (0..ne).filter(|&x| !assign[x].is_empty()).collect();
@@ -1502,6 +1555,7 @@ fn moe_ffn(
             layer_lora.and_then(|ll| ll.ffn_gate_shexp.as_ref()),
             layer_lora.and_then(|ll| ll.ffn_up_shexp.as_ref()),
             layer_lora.and_then(|ll| ll.ffn_down_shexp.as_ref()),
+            FfnBias::default(),
         );
         for t in 0..n {
             let xt = &x[t * e..(t + 1) * e];
@@ -1559,6 +1613,7 @@ fn moe_ffn(
             ex_lora.and_then(|el| el.gate.as_ref()),
             ex_lora.and_then(|el| el.up.as_ref()),
             ex_lora.and_then(|el| el.down.as_ref()),
+            m.exp_bias.as_ref().map(|b| b.of(ex)).unwrap_or_default(),
         );
     };
     match io.stream {
@@ -1592,6 +1647,36 @@ fn moe_ffn(
             out[t * e..(t + 1) * e].iter_mut().zip(&sc.ys[t * e..(t + 1) * e]).for_each(|(o, y)| *o += y);
         }
     }
+}
+
+/// The experts one token uses and their weights, from its router logits `l` (overwritten).
+pub fn route(m: &MoeFfn, l: &mut [f32], idx: &mut [usize]) -> Vec<(usize, f32)> {
+    let by_desc = |l: &[f32], idx: &mut [usize]| {
+        idx.sort_unstable_by(|&a, &b| l[b].partial_cmp(&l[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)))
+    };
+    match m.gating {
+        MoeGating::Softmax => {
+            crate::ops::softmax(l);
+            by_desc(l, idx);
+            let top = &idx[..m.n_used];
+            let norm = if m.norm_topk { top.iter().map(|&i| l[i]).sum::<f32>() } else { 1.0 };
+            top.iter().map(|&i| (i, if m.unit_weights { 1.0 } else { l[i] / norm })).collect()
+        }
+        MoeGating::SoftmaxWeight => {
+            by_desc(l, idx);
+            let top = &idx[..m.n_used];
+            let mut w: Vec<f32> = top.iter().map(|&i| l[i]).collect();
+            crate::ops::softmax(&mut w);
+            top.iter().zip(w).map(|(&i, w)| (i, if m.unit_weights { 1.0 } else { w })).collect()
+        }
+    }
+}
+
+/// `x / rms(x)` (an RMS norm without a weight).
+pub fn rmsnorm_noweight(x: &mut [f32], eps: f32) {
+    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let s = 1.0 / (ms + eps).sqrt();
+    x.iter_mut().for_each(|v| *v *= s);
 }
 
 fn add_inplace(x: &mut [f32], b: &[f32]) {
@@ -1629,6 +1714,7 @@ fn attention(
     pos0: usize,
     window: usize,
     softcap: Option<f32>,
+    sinks: Option<&[f32]>,
     q: &[f32],
     cache: &LayerCache,
     out: &mut [f32],
@@ -1692,10 +1778,18 @@ fn attention(
             *s = v;
             max = max.max(v);
         }
+        // a sink is one more softmax entry, with no value
+        let sink = sinks.map(|s| s[h]);
+        if let Some(s) = sink {
+            max = max.max(s);
+        }
         let mut sum = 0.0f32;
         for s in sc.iter_mut() {
             *s = (*s - max).exp();
             sum += *s;
+        }
+        if let Some(s) = sink {
+            sum += (s - max).exp();
         }
         let inv = 1.0 / sum;
         let o = unsafe { std::slice::from_raw_parts_mut(out_p.get().add(t * qd + h * hd), hd) };
@@ -1805,8 +1899,8 @@ mod tests {
         let mut sc = vec![0.0; 2 * slots];
         // without and with soft-capping (where adding q·μ back is what keeps it exact)
         for softcap in [None, Some(5.0)] {
-            attention(&pool, n_head, n_kv, hd, n_tok, 20, 0, softcap, &q, &tq, &mut oa, &mut sc, slots, None);
-            attention(&pool, n_head, n_kv, hd, n_tok, 20, 0, softcap, &q, &f, &mut ob, &mut sc, slots, None);
+            attention(&pool, n_head, n_kv, hd, n_tok, 20, 0, softcap, None, &q, &tq, &mut oa, &mut sc, slots, None);
+            attention(&pool, n_head, n_kv, hd, n_tok, 20, 0, softcap, None, &q, &f, &mut ob, &mut sc, slots, None);
             for (a, b) in oa.iter().zip(&ob) {
                 assert!((a - b).abs() < 1e-2 * (1.0 + b.abs()), "softcap {softcap:?}: {a} vs {b}");
             }

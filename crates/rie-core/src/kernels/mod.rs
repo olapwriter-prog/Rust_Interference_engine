@@ -230,6 +230,8 @@ pub fn vec_dot(ty: GgmlType, w: &[u8], a: ActRow<'_>, n: usize) -> f32 {
             }
             reference::vec_dot_q6_k(w, a)
         }
+        (GgmlType::MXFP4, ActRow::Q8_0(a)) => reference::vec_dot_mxfp4(w, &a[..n / QK]),
+        (GgmlType::NVFP4, ActRow::Q8_0(a)) => reference::vec_dot_nvfp4(w, &a[..n / QK]),
         (GgmlType::Q2_K | GgmlType::Q3_K, ActRow::Q8K(a)) => reference::vec_dot_k_generic(ty, w, &a[..n / QK_K]),
         _ => panic!("vec_dot: activation format does not match weight type {ty:?}"),
     }

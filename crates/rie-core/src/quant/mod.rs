@@ -31,6 +31,10 @@ pub enum GgmlType {
     /// 8-bit float (1 sign, 4 exponent, 3 mantissa bits; "E4M3FN"): FP8 checkpoint tables
     /// that converters keep byte for byte (Qwen4's per-layer embedding table).
     F8_E4M3,
+    /// OCP MXFP4: blocks of 32 E2M1 values with one E8M0 (power-of-two) scale (gpt-oss experts).
+    MXFP4,
+    /// NVFP4: blocks of 64 E2M1 values in four sub-blocks of 16, each with a UE4M3 scale.
+    NVFP4,
 }
 
 impl GgmlType {
@@ -49,6 +53,8 @@ impl GgmlType {
             13 => Self::Q5_K,
             14 => Self::Q6_K,
             30 => Self::BF16,
+            39 => Self::MXFP4,
+            40 => Self::NVFP4,
             43 => Self::F8_E4M3,
             _ => return None,
         })
@@ -68,6 +74,8 @@ impl GgmlType {
             Self::Q5_K => 13,
             Self::Q6_K => 14,
             Self::BF16 => 30,
+            Self::MXFP4 => 39,
+            Self::NVFP4 => 40,
             Self::F8_E4M3 => 43,
         }
     }
@@ -75,7 +83,8 @@ impl GgmlType {
     pub fn block_size(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 | Self::F8_E4M3 => 1,
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => QK,
+            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::MXFP4 => QK,
+            Self::NVFP4 => 64,
             _ => QK_K,
         }
     }
@@ -95,6 +104,8 @@ impl GgmlType {
             Self::Q5_K => 176,
             Self::Q6_K => 210,
             Self::F8_E4M3 => 1,
+            Self::MXFP4 => 17,
+            Self::NVFP4 => 36,
         }
     }
     pub fn row_bytes(self, n: usize) -> usize {
@@ -119,12 +130,14 @@ impl GgmlType {
             Self::Q5_K => "Q5_K",
             Self::Q6_K => "Q6_K",
             Self::F8_E4M3 => "F8_E4M3",
+            Self::MXFP4 => "MXFP4",
+            Self::NVFP4 => "NVFP4",
         }
     }
     /// Which activation format the fast dot kernel for this weight type consumes.
     pub fn act_format(self) -> ActFormat {
         match self {
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => ActFormat::Q8_0,
+            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::MXFP4 | Self::NVFP4 => ActFormat::Q8_0,
             Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::Q2_K | Self::Q3_K => ActFormat::Q8K,
             Self::F32 | Self::F16 | Self::BF16 | Self::F8_E4M3 => ActFormat::F32,
         }
@@ -222,6 +235,28 @@ pub fn quantize_row_q8_k(x: &[f32], out: &mut [BlockQ8K]) {
         }
         ob.d = 1.0 / iscale;
     }
+}
+
+/// E2M1 values, doubled (ggml `kvalues_fp4`); the block scales below carry the factor ½.
+pub const KVALUES_FP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Half the value of an E8M0 scale byte, `2^(e - 128)` (ggml `GGML_E8M0_TO_FP32_HALF`).
+#[inline]
+pub fn e8m0_half(e: u8) -> f32 {
+    let bits = if e < 2 { 0x0020_0000u32 << e } else { ((e - 1) as u32) << 23 };
+    f32::from_bits(bits)
+}
+
+/// Half the value of an unsigned E4M3 scale byte (ggml `ggml_ue4m3_to_fp32`).
+#[inline]
+pub fn ue4m3_half(x: u8) -> f32 {
+    if x == 0 || x == 0x7F {
+        return 0.0;
+    }
+    let exp = ((x >> 3) & 0xF) as i32;
+    let man = (x & 7) as f32;
+    let raw = if exp == 0 { man * 2f32.powi(-9) } else { (1.0 + man / 8.0) * 2f32.powi(exp - 7) };
+    raw * 0.5
 }
 
 /// Value of one E4M3FN byte (no infinities; `0x7F`/`0xFF` are NaN).

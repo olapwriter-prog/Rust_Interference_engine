@@ -252,9 +252,12 @@ pub fn moefy(gguf: Arc<GgufFile>, opts: &MoefyOptions) -> Result<(Vec<u8>, Vec<L
     }
     let m = (ff - sh) / ne;
     let e = c.n_embd;
+    if !matches!(c.act, Activation::Silu | Activation::GeluTanh) {
+        bail!(Unsupported, "moefy needs a SiLU or GELU feed-forward block");
+    }
     let act = |x: f32| match c.act {
-        Activation::Silu => silu(x),
         Activation::GeluTanh => gelu_tanh(x),
+        _ => silu(x),
     };
 
     // calibration: feed-forward inputs of every layer

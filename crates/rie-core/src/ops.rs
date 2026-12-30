@@ -81,6 +81,27 @@ impl Rope {
         Rope { dim, neox, inv_freq, mscale: 1.0, frozen: Vec::new() }
     }
 
+    /// YaRN (see [`crate::model::config::YarnConfig`]): pair `i` blends its original
+    /// frequency with the frequency divided by `factor`, by a ramp over the correction
+    /// range of pair indices; cos/sin are scaled by `mscale`. `base` is the RoPE base.
+    pub fn set_yarn(&mut self, base: f32, y: &crate::model::config::YarnConfig) {
+        let dim = self.dim as f32;
+        let corr = |rot: f32| dim * (y.orig_ctx as f32 / (rot * 2.0 * std::f32::consts::PI)).ln() / (2.0 * base.ln());
+        let (mut lo, mut hi) = (corr(y.beta_fast), corr(y.beta_slow));
+        if y.truncate {
+            lo = lo.floor();
+            hi = hi.ceil();
+        }
+        let (lo, hi) = (lo.max(0.0), hi.min(dim - 1.0));
+        for (i, f) in self.inv_freq.iter_mut().enumerate() {
+            let ramp = 1.0 - ((i as f32 - lo) / (hi - lo).max(0.001)).clamp(0.0, 1.0);
+            let mix = ramp * y.ext_factor;
+            let interp = *f / y.factor;
+            *f = interp * (1.0 - mix) + *f * mix;
+        }
+        self.mscale *= y.mscale;
+    }
+
     /// Apply llama.cpp's interleaved M-RoPE (`GGML_ROPE_TYPE_IMROPE`) sections for text
     /// positions `[p, p, p, 0]`: pair `i` (sector `i % sum(sections)`) rotates with `p` if
     /// its sector belongs to the interleaved t/h/w part, otherwise it stays as it is.

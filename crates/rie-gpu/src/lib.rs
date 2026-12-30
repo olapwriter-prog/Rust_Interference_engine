@@ -235,6 +235,13 @@ const P_LOGITS: usize = 13;
 
 impl GpuBackend {
     pub fn new(model: Arc<Model>, cfg: GpuConfig) -> Result<Self> {
+        {
+            use rie_core::model::Arch;
+            let c = &model.cfg;
+            if matches!(c.arch, Arch::GptOss | Arch::MuseGlimmer) || c.yarn.is_some() {
+                return Err(Error::Unsupported(format!("{} models run on the CPU backend only", c.arch_name)));
+            }
+        }
         if model.cfg.delta.is_some() {
             return Err(Error::Unsupported("Gated DeltaNet models (Qwen3.5, Qwen4) require the CPU backend".into()));
         }

@@ -3,7 +3,7 @@
 pub mod config;
 pub mod cpu;
 
-pub use config::{Activation, Arch, DeltaVariant, HcConfig, ModelConfig, PleConfig, QsaConfig};
+pub use config::{Activation, Arch, DeltaVariant, HcConfig, ModelConfig, MoeGating, PleConfig, QsaConfig, YarnConfig};
 
 /// True if any layer uses a mixture-of-experts feed-forward block.
 pub fn is_moe(m: &Model) -> bool {
@@ -75,6 +75,12 @@ pub struct LayerWeights {
     pub bq: Option<Vec<f32>>,
     pub bk: Option<Vec<f32>>,
     pub bv: Option<Vec<f32>>,
+    /// Output projection bias (gpt-oss).
+    pub bo: Option<Vec<f32>>,
+    /// Per-head attention sink logits (gpt-oss): an extra softmax entry with no value.
+    pub sinks: Option<Vec<f32>>,
+    /// Separate attention output gate `[q_dim, n_embd]`: `att *= sigmoid(gate·x)` (Muse Glimmer).
+    pub wgate: Option<Weight>,
     pub q_norm: Option<Vec<f32>>,
     pub k_norm: Option<Vec<f32>>,
     pub post_attn_norm: Option<Vec<f32>>,
@@ -113,6 +119,42 @@ pub struct MoeFfn {
     /// `rie moefy`, GGUF key `rie.expert_gating = "unit"`): with all experts selected the
     /// result equals the original dense feed-forward block exactly.
     pub unit_weights: bool,
+    /// Router bias added to the logits (gpt-oss).
+    pub router_bias: Option<Vec<f32>>,
+    pub gating: MoeGating,
+    /// Per-expert projection biases (gpt-oss).
+    pub exp_bias: Option<Box<ExpertBias>>,
+}
+
+/// Biases of every expert's projections, expert after expert.
+pub struct ExpertBias {
+    pub n_ff: usize,
+    pub n_embd: usize,
+    /// `[n_expert × n_ff]`
+    pub gate: Vec<f32>,
+    /// `[n_expert × n_ff]`
+    pub up: Vec<f32>,
+    /// `[n_expert × n_embd]`
+    pub down: Vec<f32>,
+}
+
+impl ExpertBias {
+    pub fn of(&self, ex: usize) -> FfnBias<'_> {
+        let (ff, e) = (self.n_ff, self.n_embd);
+        FfnBias {
+            gate: Some(&self.gate[ex * ff..(ex + 1) * ff]),
+            up: Some(&self.up[ex * ff..(ex + 1) * ff]),
+            down: Some(&self.down[ex * e..(ex + 1) * e]),
+        }
+    }
+}
+
+/// Biases of one gated feed-forward block (each slice is added after its matmul).
+#[derive(Clone, Copy, Default)]
+pub struct FfnBias<'a> {
+    pub gate: Option<&'a [f32]>,
+    pub up: Option<&'a [f32]>,
+    pub down: Option<&'a [f32]>,
 }
 
 pub enum Ffn {
@@ -147,6 +189,7 @@ impl LayerWeights {
         if let Some(q) = &self.qsa {
             v.extend([&q.q_proj, &q.k_proj]);
         }
+        v.extend(self.wgate.iter());
         if let Some(p) = &self.ple {
             v.extend([&p.key, &p.value]);
         }
@@ -390,7 +433,26 @@ impl Model {
                     Some(gate) => Some(DenseFfn { gate, up: get(&p("ffn_up_shexp.weight"))?, down: get(&p("ffn_down_shexp.weight"))? }),
                     None => None,
                 };
+                let flat_opt = |name: &str, len: usize| -> Result<Option<Vec<f32>>> {
+                    match g.tensor(&p(name)) {
+                        Some(_) => Ok(Some(flat(&p(name), len)?)),
+                        None => Ok(None),
+                    }
+                };
+                let exp_bias = match flat_opt("ffn_gate_exps.bias", ne * ff)? {
+                    Some(gate) => Some(Box::new(ExpertBias {
+                        n_ff: ff,
+                        n_embd: cfg.n_embd,
+                        gate,
+                        up: flat(&p("ffn_up_exps.bias"), ne * ff)?,
+                        down: flat(&p("ffn_down_exps.bias"), ne * cfg.n_embd)?,
+                    })),
+                    None => None,
+                };
                 Ffn::Moe(MoeFfn {
+                    router_bias: flat_opt("ffn_gate_inp.bias", ne)?,
+                    gating: cfg.moe_gating,
+                    exp_bias,
                     router,
                     experts,
                     n_used: cfg.n_expert_used.clamp(1, ne),
@@ -469,9 +531,13 @@ impl Model {
                 bq: opt_vec(&p("attn_q.bias"))?,
                 bk: opt_vec(&p("attn_k.bias"))?,
                 bv: opt_vec(&p("attn_v.bias"))?,
+                bo: opt_vec(&p("attn_output.bias"))?,
+                sinks: opt_vec(&p("attn_sinks.weight"))?,
+                wgate: if is_linear { None } else { opt(&p("attn_gate.weight"))? },
                 q_norm: opt_vec(&p("attn_q_norm.weight"))?,
                 k_norm: opt_vec(&p("attn_k_norm.weight"))?,
-                post_attn_norm: opt_vec(&p("post_attention_norm.weight"))?,
+                // gpt-oss names its pre-FFN norm `post_attention_norm`
+                post_attn_norm: if cfg.arch == Arch::GptOss { None } else { opt_vec(&p("post_attention_norm.weight"))? },
                 delta,
                 ffn_norm: match opt_vec(&p("ffn_norm.weight"))? {
                     Some(v) => v,

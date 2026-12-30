@@ -54,6 +54,8 @@ CPUs (e.g. Core i5-1345U: 2 P + 8 E) and counts one thread per physical core; `-
 | `llama` + `*_exps` tensors | Mixtral-style MoE (CPU backend) |
 | `qwen35`, `qwen35moe` | Qwen3.5 dense and MoE hybrids (Gated DeltaNet + gated attention, CPU backend) |
 | `qwen4exp` | **Qwen4-35B-A3B** text, Qwen3.8-Flash-Next (CPU backend; see below) |
+| `gpt-oss` | **gpt-oss-20b** (MXFP4 experts, attention sinks, YaRN, CPU backend) |
+| `muse-glimmer` | **Muse Glimmer 1.5** text (3:1 sliding RoPE / global NoPE layers, gated attention, CPU backend) |
 
 **Qwen4** (`qwen4exp`, as llama.cpp writes it) runs its full text model: Gated DeltaNet layers
 with llama.cpp's tiled value heads, gated attention with **QSA sparse attention** (each query
@@ -67,13 +69,19 @@ Merged tensors written by current converters (`attn_qkv_gate`, `ssm_beta_alpha`,
 tower are skipped (no speculative decoding, text only). `tests/qwen4exp.rs` checks every token
 against an independent implementation of llama.cpp's `qwen4exp` graph.
 
+**gpt-oss** and **Muse Glimmer** are checked against Hugging Face `transformers` itself:
+`scripts/hf_parity/` builds tiny random models with the official modeling code, writes them as
+GGUF with llama.cpp's conversion rules, and `tests/hf_parity.rs` compares every token's logits
+(`cargo run --release -p rie-core --example logits_check -- FILE.gguf` checks any such file).
+gpt-oss uses the Harmony chat format (answers go to the `final` channel).
+
 **Quantizations:** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K
-(so Q4_K_M, Q5_K_M, Q6_K and Q8_0 files all work), plus F8_E4M3 tables. Fast int8 SIMD paths exist for Q4_0, Q4_1,
+(so Q4_K_M, Q5_K_M, Q6_K and Q8_0 files all work), plus F8_E4M3 tables, MXFP4 and NVFP4 (generic path). Fast int8 SIMD paths exist for Q4_0, Q4_1,
 Q5_0, Q5_1, Q8_0, Q4_K, Q5_K and Q6_K; Q2_K/Q3_K use a generic path.
 
 **Tokenizers:** SentencePiece-BPE (`llama`) and byte-level BPE (`gpt2`) with the Llama-3,
 Qwen2, Qwen3.5/Qwen4, GPT-2, SmolLM and GPT-4o pre-tokenizers. **Chat templates:** Llama 3, ChatML (Qwen,
-SmolLM), Gemma, Phi-3, Mistral, Granite, all auto-detected.
+SmolLM), Gemma, Phi-3, Mistral, Granite, Harmony (gpt-oss), all auto-detected.
 
 ### Picking a model for a phone
 

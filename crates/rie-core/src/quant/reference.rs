@@ -210,6 +210,25 @@ pub fn dequantize_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
                 }
             }
         }
+        GgmlType::MXFP4 => {
+            let d = crate::quant::e8m0_half(b[0]);
+            let kv = &crate::quant::KVALUES_FP4;
+            for j in 0..16 {
+                y[j] = kv[(b[1 + j] & 0xF) as usize] as f32 * d;
+                y[j + 16] = kv[(b[1 + j] >> 4) as usize] as f32 * d;
+            }
+        }
+        GgmlType::NVFP4 => {
+            let kv = &crate::quant::KVALUES_FP4;
+            for s in 0..4 {
+                let d = crate::quant::ue4m3_half(b[s]);
+                let qs = &b[4 + 8 * s..12 + 8 * s];
+                for j in 0..8 {
+                    y[16 * s + j] = kv[(qs[j] & 0xF) as usize] as f32 * d;
+                    y[16 * s + j + 8] = kv[(qs[j] >> 4) as usize] as f32 * d;
+                }
+            }
+        }
         GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::F8_E4M3 => unreachable!("not a block type"),
     }
 }
@@ -217,6 +236,41 @@ pub fn dequantize_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
 // ---------------------------------------------------------------------------------------
 // Scalar int8 dot products: weight row (raw block bytes) · quantized activation row.
 // ---------------------------------------------------------------------------------------
+
+pub fn vec_dot_mxfp4(w: &[u8], a: &[BlockQ8_0]) -> f32 {
+    let kv = &crate::quant::KVALUES_FP4;
+    let mut sum = 0.0f32;
+    for (b, ab) in w.chunks_exact(17).zip(a) {
+        let mut s = 0i32;
+        for j in 0..16 {
+            s += kv[(b[1 + j] & 0xF) as usize] as i32 * ab.qs[j] as i32;
+            s += kv[(b[1 + j] >> 4) as usize] as i32 * ab.qs[j + 16] as i32;
+        }
+        sum += crate::quant::e8m0_half(b[0]) * ab.d * s as f32;
+    }
+    sum
+}
+
+/// NVFP4 (64 values per block) against Q8_0 activations (32 per block): each activation
+/// block covers two 16-value sub-blocks.
+pub fn vec_dot_nvfp4(w: &[u8], a: &[BlockQ8_0]) -> f32 {
+    let kv = &crate::quant::KVALUES_FP4;
+    let mut sum = 0.0f32;
+    for (b, ab) in w.chunks_exact(36).zip(a.chunks_exact(2)) {
+        for s in 0..4 {
+            let act = &ab[s / 2];
+            let off = (s % 2) * 16;
+            let qs = &b[4 + 8 * s..12 + 8 * s];
+            let mut acc = 0i32;
+            for j in 0..8 {
+                acc += kv[(qs[j] & 0xF) as usize] as i32 * act.qs[off + j] as i32;
+                acc += kv[(qs[j] >> 4) as usize] as i32 * act.qs[off + j + 8] as i32;
+            }
+            sum += crate::quant::ue4m3_half(b[s]) * act.d * acc as f32;
+        }
+    }
+    sum
+}
 
 pub fn vec_dot_q4_0(w: &[u8], a: &[BlockQ8_0]) -> f32 {
     let mut sum = 0.0f32;
