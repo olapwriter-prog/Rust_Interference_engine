@@ -150,3 +150,91 @@ fn synthetic_gpt_oss_and_muse_glimmer() {
         assert!(err < 0.03 * mx && mean < 5e-3 * mx, "{arch} {wt:?}: max {err}, mean {mean} (max logit {mx})");
     }
 }
+
+/// A LoRA adapter on Inkling 2 Loop gives the logits of a file with the same change merged into
+/// its weights, for every projection that can have one, in one batch and token by token.
+#[test]
+fn inkling2_adapter_equals_merged_weights() {
+    use rie_core::gguf::{writer::GgufWriter, Value};
+    use rie_core::lora::LoraAdapter;
+    use rie_core::quant::GgmlType::F32;
+    let base = GgufFile::open(data("inkloop.gguf")).unwrap();
+    let floats = |b: &[u8]| -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+    let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let (rank, alpha) = (2usize, 4.0f32);
+    // adapter name, tensor it changes, first row and number of rows (layer 3 is in the loop)
+    let (e, ff) = (64usize, 32usize);
+    let expert = |x: usize, up: usize| ((2 * x + up) * ff, ff);
+    let mut parts = vec![];
+    for n in ["attn_q", "attn_k", "attn_v", "attn_output", "attn_gate"] {
+        let rows = base.tensor(&format!("blk.3.{n}.weight")).unwrap().n_rows();
+        parts.push((n.to_string(), format!("{n}.weight"), (0, rows)));
+    }
+    for x in [0usize, 5] {
+        parts.push((format!("ffn_gate_exps.{x}"), "ffn_gate_up_exps.weight".into(), expert(x, 0)));
+        parts.push((format!("ffn_up_exps.{x}"), "ffn_gate_up_exps.weight".into(), expert(x, 1)));
+        parts.push((format!("ffn_down_exps.{x}"), "ffn_down_exps.weight".into(), (x * e, e)));
+    }
+    let mut merged: Vec<(String, Vec<u64>, Vec<u8>)> =
+        base.tensors.iter().map(|t| (t.name.clone(), t.dims.clone(), base.tensor_data(t).to_vec())).collect();
+    let mut lora = GgufWriter::new();
+    lora.kv("adapter.type", Value::String("lora".into()));
+    lora.kv("adapter.lora.alpha", Value::F32(alpha));
+    let mut seed = 1u32;
+    let mut rnd = |n: usize| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 16) as f32 / 65536.0 * 0.4 - 0.2
+            })
+            .collect()
+    };
+    for (name, tensor, (r0, rows)) in &parts {
+        let t = merged.iter_mut().find(|t| t.0 == format!("blk.3.{tensor}")).unwrap();
+        let cols = t.1[0] as usize;
+        let (a, b) = (rnd(rank * cols), rnd(rows * rank));
+        let mut w = floats(&t.2);
+        for r in 0..*rows {
+            for c in 0..cols {
+                w[(r0 + r) * cols + c] += alpha / rank as f32 * (0..rank).map(|k| b[r * rank + k] * a[k * cols + c]).sum::<f32>();
+            }
+        }
+        t.2 = bytes(&w);
+        lora.tensor(&format!("blk.3.{name}.weight.lora_a"), &[cols as u64, rank as u64], F32, bytes(&a));
+        lora.tensor(&format!("blk.3.{name}.weight.lora_b"), &[rank as u64, *rows as u64], F32, bytes(&b));
+    }
+    let path = std::env::temp_dir().join(format!("rie-ink-lora-{}.gguf", std::process::id()));
+    std::fs::write(&path, lora.to_bytes()).unwrap();
+    let adapter = Arc::new(LoraAdapter::load(&path, 8).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    let mut w = GgufWriter::new();
+    base.metadata.iter().for_each(|(k, v)| {
+        w.kv(k, v.clone());
+    });
+    for (n, dims, d) in merged {
+        w.tensor(&n, &dims, F32, d);
+    }
+    let merged = GgufFile::from_bytes(w.to_bytes()).unwrap();
+
+    let pool = Arc::new(ThreadPool::new(PoolConfig { n_threads: 2, cores: vec![], spin: Duration::from_micros(20) }));
+    let tokens: Vec<u32> = (0..24).map(|i| (i * 37 + 5) % 96).collect();
+    let run = |g: GgufFile, lora: Option<Arc<LoraAdapter>>, batch: usize| -> Vec<f32> {
+        let model = Arc::new(Model::load(Arc::new(g)).unwrap());
+        let nv = model.cfg.n_vocab;
+        let mut be = CpuBackend::new(model, pool.clone(), 32, batch);
+        be.set_lora(lora);
+        let mut out = vec![0.0; tokens.len() * nv];
+        for (i, t) in tokens.chunks(batch).enumerate() {
+            be.forward(t, i * batch, true, &mut out[i * batch * nv..(i * batch + t.len()) * nv]).unwrap();
+        }
+        out
+    };
+    let open = || GgufFile::open(data("inkloop.gguf")).unwrap();
+    let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let want = run(merged, None, 24);
+    assert!(diff(&want, &run(open(), None, 24)) > 0.1, "the adapter has no effect");
+    for batch in [24, 1] {
+        let d = diff(&want, &run(open(), Some(adapter.clone()), batch));
+        assert!(d < 2e-3, "batch {batch}: {d}");
+    }
+}

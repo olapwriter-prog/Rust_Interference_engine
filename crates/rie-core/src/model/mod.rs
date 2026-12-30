@@ -644,6 +644,9 @@ impl Model {
     /// Matrices worth repacking to [`GgmlType::Lut4`]: the low-bit ones every token uses.
     fn repackable(&mut self) -> Vec<&mut Weight> {
         let mut v = vec![&mut self.output];
+        if let Some(m) = &mut self.inkling {
+            v.extend(m.repackable());
+        }
         for l in &mut self.layers {
             v.extend([&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo]);
             let blocks: Vec<&mut DenseFfn> = match &mut l.ffn {

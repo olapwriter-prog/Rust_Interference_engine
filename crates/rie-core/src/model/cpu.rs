@@ -1197,14 +1197,12 @@ impl Backend for CpuBackend {
             if tokens.is_empty() || tokens.len() > self.max_batch || pos + tokens.len() > self.n_ctx {
                 bail!(Runtime, "batch of {} at {pos} exceeds the batch size {} or context {}", tokens.len(), self.max_batch, self.n_ctx);
             }
-            if self.lora.is_some() {
-                bail!(Unsupported, "LoRA adapters on Inkling 2 models");
-            }
+            let lora = self.lora.as_deref();
             let pool = self.pool.clone();
             if tokens.len() == 1 {
-                return pool.decode(|| m.forward(&self.model, &pool, st, tokens, pos, all_logits, logits));
+                return pool.decode(|| m.forward(&self.model, &pool, st, lora, tokens, pos, all_logits, logits));
             }
-            return m.forward(&self.model, &pool, st, tokens, pos, all_logits, logits);
+            return m.forward(&self.model, &pool, st, lora, tokens, pos, all_logits, logits);
         }
         if tokens.len() == 1 {
             let pool = self.pool.clone();

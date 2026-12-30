@@ -23,6 +23,7 @@ use super::Model;
 use crate::error::{bail, Error, Result};
 use crate::gguf::GgufFile;
 use crate::kernels::matmul::{formats_for, matmul, QuantActs};
+use crate::lora::{ExpertLora, LayerLora, LoraAdapter, LoraPair};
 use crate::tensor::Weight;
 use crate::threadpool::ThreadPool;
 
@@ -346,6 +347,15 @@ impl InklingModel {
         }
     }
 
+    /// The projections large enough to be worth repacking (see `Model::repack_low_bit`).
+    pub(super) fn repackable(&mut self) -> Vec<&mut Weight> {
+        self.layers
+            .iter_mut()
+            .flat_map(|l| [&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo, &mut l.wgate, &mut l.gate_up, &mut l.down])
+            .map(|s| &mut s.w)
+            .collect()
+    }
+
     fn n_slots(&self) -> usize {
         self.layers.len() + self.looped.as_ref().map_or(0, |l| (l.passes - 1) * (l.end - l.start))
     }
@@ -440,6 +450,13 @@ fn mm(pool: &ThreadPool, acts: &mut QuantActs, x: &[f32], n: usize, w: &Scaled, 
 fn mm_raw(pool: &ThreadPool, acts: &mut QuantActs, x: &[f32], n: usize, w: &Weight, out: &mut [f32]) {
     acts.prepare(pool, &x[..n * w.cols], n, w.cols, &formats_for(&[w]));
     matmul(pool, acts, w, &mut out[..n * w.rows]);
+}
+
+/// `out += s·B·(A·x)` for the projection `pick` selects, if the adapter has it.
+fn add_lora(lora: Option<(&LoraAdapter, &LayerLora)>, pick: fn(&LayerLora) -> Option<&LoraPair>, x: &[f32], n: usize, out: &mut [f32]) {
+    if let Some((la, ll)) = lora {
+        la.apply(pick(ll), x, n, out);
+    }
 }
 
 /// Causal short convolution over `n` rows of `c` channels with a residual, continuing from
@@ -556,11 +573,13 @@ impl InklingModel {
         cur: Vec<f32>,
         blocks: &mut Vec<Vec<f32>>,
         messages: Option<(&[f32], &LoopLayer)>,
+        lora: Option<&LoraAdapter>,
         pos: usize,
         n: usize,
         e: usize,
     ) -> Vec<f32> {
         let l = &self.layers[il];
+        let lora = lora.and_then(|la| la.layers.get(il).map(|ll| (la, ll)));
         let (nh, nkv, hd) = (l.n_head, l.n_head_kv, l.head_dim);
         let (qd, kvd) = (nh * hd, nkv * hd);
         let k = self.n_conv;
@@ -597,16 +616,21 @@ impl InklingModel {
 
         let mut q = vec![0.0; n * qd];
         mm(pool, acts, &inputs[0], n, &l.wq, &mut q);
+        add_lora(lora, |l| l.attn_q.as_ref(), &inputs[0], n, &mut q);
         let mut kr = vec![0.0; n * kvd];
         mm(pool, acts, &inputs[1], n, &l.wk, &mut kr);
+        add_lora(lora, |l| l.attn_k.as_ref(), &inputs[1], n, &mut kr);
         let mut vr = vec![0.0; n * kvd];
         mm(pool, acts, &inputs[2], n, &l.wv, &mut vr);
+        add_lora(lora, |l| l.attn_v.as_ref(), &inputs[2], n, &mut vr);
         let mut r = vec![0.0; n * nh * self.n_rel];
         mm(pool, acts, &inputs[0], n, &l.rel, &mut r);
         let mut sinks = vec![0.0; n * nh];
         mm(pool, acts, &inputs[0], n, &l.sink, &mut sinks);
         let mut gate = vec![0.0; n * qd];
         mm(pool, acts, &inputs[0], n, &l.wgate, &mut gate);
+        // the adapter's `attn_gate` slot
+        add_lora(lora, |l| l.in_proj_z.as_ref(), &inputs[0], n, &mut gate);
         let taps = |inp: &[f32], w: &Option<Scaled>, acts: &mut QuantActs| -> Option<Vec<f32>> {
             w.as_ref().map(|w| {
                 let mut o = vec![0.0; n * w.w.rows];
@@ -687,6 +711,7 @@ impl InklingModel {
         att.iter_mut().zip(&gate).for_each(|(a, g)| *a *= sigmoid(*g));
         let mut o = vec![0.0; n * e];
         mm(pool, acts, &att, n, &l.wo, &mut o);
+        add_lora(lora, |l| l.attn_output.as_ref(), &att, n, &mut o);
         let attn_out = convolve(&o, n, e, &l.attn_post_conv, k, &mut s.conv[2], None);
 
         // the first layer of a block starts a new residual stream
@@ -703,12 +728,22 @@ impl InklingModel {
             x = control(pool, acts, &x, &msg, &ll.ctrl[3], n, e);
         }
         x.chunks_exact_mut(e).for_each(|r| rms_w(r, &l.ffn_norm, self.eps));
-        let y = self.moe(pool, &mut st.acts, l, &x, n, e);
+        let y = self.moe(pool, &mut st.acts, l, lora, &x, n, e);
         let y = convolve(&y, n, e, &l.ffn_post_conv, k, &mut st.slots[slot].conv[3], None);
         ffn_inp.iter().zip(&y).map(|(a, b)| a + b).collect()
     }
 
-    fn moe(&self, pool: &ThreadPool, acts: &mut QuantActs, l: &InkLayer, x: &[f32], n: usize, e: usize) -> Vec<f32> {
+    #[allow(clippy::too_many_arguments)]
+    fn moe(
+        &self,
+        pool: &ThreadPool,
+        acts: &mut QuantActs,
+        l: &InkLayer,
+        lora: Option<(&LoraAdapter, &LayerLora)>,
+        x: &[f32],
+        n: usize,
+        e: usize,
+    ) -> Vec<f32> {
         let ne = self.n_expert;
         let ff = self.n_ff;
         let mut logits = vec![0.0; n * ne];
@@ -740,11 +775,25 @@ impl InklingModel {
             let mut gu = vec![0.0; m * 2 * ff];
             mm_raw(pool, acts, &xs, m, &gu_w, &mut gu);
             let gs = l.gate_up.scale.as_ref().map_or(1.0, |s| if s.len() == 1 { s[0] } else { s[ex] });
+            gu.iter_mut().for_each(|v| *v *= gs);
+            // an adapter has separate gate and up parts, as for other MoE models
+            let ex_lora: Option<(&LoraAdapter, &ExpertLora)> = lora.and_then(|(la, ll)| ll.experts.get(ex).map(|el| (la, el)));
+            if let Some((la, el)) = ex_lora {
+                for (off, pair) in [(0, &el.gate), (ff, &el.up)] {
+                    if pair.is_some() {
+                        let mut d = vec![0.0; m * ff];
+                        la.apply(pair.as_ref(), &xs, m, &mut d);
+                        for (row, dr) in gu.chunks_exact_mut(2 * ff).zip(d.chunks_exact(ff)) {
+                            row[off..off + ff].iter_mut().zip(dr).for_each(|(a, b)| *a += b);
+                        }
+                    }
+                }
+            }
             let mut h = vec![0.0; m * ff];
             for i in 0..m {
                 for j in 0..ff {
-                    let g = gu[i * 2 * ff + j] * gs;
-                    let u = gu[i * 2 * ff + ff + j] * gs;
+                    let g = gu[i * 2 * ff + j];
+                    let u = gu[i * 2 * ff + ff + j];
                     let a = self.situ_beta * (g / self.situ_beta).tanh() * sigmoid(g);
                     let u = if self.situ_lb > 0.0 { self.situ_lb * (u / self.situ_lb).tanh() } else { u };
                     h[i * ff + j] = a * u;
@@ -754,20 +803,26 @@ impl InklingModel {
             let mut y = vec![0.0; m * e];
             mm_raw(pool, acts, &h, m, &d_w, &mut y);
             let ds = l.down.scale.as_ref().map_or(1.0, |s| if s.len() == 1 { s[0] } else { s[ex] });
+            y.iter_mut().for_each(|v| *v *= ds);
+            if let Some((la, el)) = ex_lora {
+                la.apply(el.down.as_ref(), &h, m, &mut y);
+            }
             for (i, &(t, w)) in toks.iter().enumerate() {
                 let o = &mut out[t * e..(t + 1) * e];
-                o.iter_mut().zip(&y[i * e..(i + 1) * e]).for_each(|(a, b)| *a += w * ds * b);
+                o.iter_mut().zip(&y[i * e..(i + 1) * e]).for_each(|(a, b)| *a += w * b);
             }
         }
         out
     }
 
     /// Forward `tokens` at positions `pos..`; writes the last row's logits, or every row's.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         model: &Model,
         pool: &ThreadPool,
         st: &mut InkState,
+        lora: Option<&LoraAdapter>,
         tokens: &[u32],
         pos: usize,
         all: bool,
@@ -818,7 +873,7 @@ impl InklingModel {
             } else {
                 None
             };
-            cur = self.layer(pool, st, il, ip, slot, cur, &mut blocks, msgs.as_ref().map(|(m, ll)| (m.as_slice(), *ll)), pos, n, e);
+            cur = self.layer(pool, st, il, ip, slot, cur, &mut blocks, msgs.as_ref().map(|(m, ll)| (m.as_slice(), *ll)), lora, pos, n, e);
         }
         let mut x = mix(&blocks, &cur, &self.output_res_query, n, e);
         x.chunks_exact_mut(e).for_each(|r| rms_w(r, &model.output_norm, self.eps));
