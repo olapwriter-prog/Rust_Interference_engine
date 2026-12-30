@@ -61,9 +61,71 @@ impl fmt::Display for CpuTopology {
     }
 }
 
+/// Logical CPUs in each Windows processor group (one entry elsewhere). Windows splits
+/// machines with more than 64 logical CPUs into groups, and `available_parallelism` counts
+/// only the caller's group.
+pub fn processor_groups() -> Vec<usize> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetActiveProcessorCount, GetActiveProcessorGroupCount};
+        // SAFETY: plain queries.
+        let n = unsafe { GetActiveProcessorGroupCount() };
+        let v: Vec<usize> = (0..n).map(|g| unsafe { GetActiveProcessorCount(g) } as usize).collect();
+        if v.len() > 1 && v.iter().all(|&c| c > 0) {
+            return v;
+        }
+    }
+    vec![std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)]
+}
+
+/// Logical CPUs this process may use: `available_parallelism`, or on a multi-group Windows
+/// machine every active processor of every group.
+pub fn usable_cpus() -> usize {
+    let g = processor_groups();
+    if g.len() > 1 {
+        g.iter().sum()
+    } else {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    }
+}
+
+/// The group thread `tid` of `n` goes to: groups get threads in proportion to their size.
+pub fn group_for(tid: usize, n: usize, sizes: &[usize]) -> usize {
+    let total: usize = sizes.iter().sum::<usize>().max(1);
+    let mut start = 0usize;
+    for (g, &size) in sizes.iter().enumerate() {
+        start += size;
+        // threads below n·(cumulative size)/total belong to groups up to g
+        if tid < (n * start).div_ceil(total) {
+            return g;
+        }
+    }
+    sizes.len().saturating_sub(1)
+}
+
+/// Place worker `tid` of `n` on a processor group (multi-group Windows machines only;
+/// Windows Server 2019 and older keep a process's threads in one group otherwise).
+pub fn spread_over_groups(tid: usize, n: usize) {
+    #[cfg(windows)]
+    {
+        let sizes = processor_groups();
+        if sizes.len() > 1 {
+            use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadGroupAffinity};
+            let g = group_for(tid, n, &sizes);
+            let mask = if sizes[g] >= usize::BITS as usize { usize::MAX } else { (1usize << sizes[g]) - 1 };
+            let aff = GROUP_AFFINITY { Mask: mask, Group: g as u16, Reserved: [0; 3] };
+            // SAFETY: sets the calling thread's own affinity to an existing group.
+            unsafe { SetThreadGroupAffinity(GetCurrentThread(), &aff, std::ptr::null_mut()) };
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (tid, n);
+}
+
 impl CpuTopology {
     pub fn detect() -> Self {
-        let n_logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let n_logical = usable_cpus();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(t) = linux::detect(n_logical) {
             return t;
@@ -363,6 +425,7 @@ mod windows {
     /// higher class). One logical CPU per physical core is listed, so SMT siblings are not
     /// counted as cores.
     pub fn detect(n_logical: usize) -> Option<CpuTopology> {
+        let groups = processor_groups();
         let mut len: u32 = 0;
         // SAFETY: the first call only reports the buffer size.
         unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut len) };
@@ -406,9 +469,11 @@ mod windows {
                 // SAFETY: the processor variant is the one filled for RelationProcessorCore.
                 let p = unsafe { info.Anonymous.Processor };
                 let gm = p.GroupMask[0];
-                // logical CPUs of processor group 0 (the group this process runs in)
-                if gm.Group == 0 && gm.Mask != 0 {
-                    cores.push((p.EfficiencyClass, gm.Mask.trailing_zeros() as usize));
+                // one logical CPU per core, numbered across groups (group g starts after
+                // the CPUs of the groups before it)
+                if gm.Mask != 0 {
+                    let first: usize = groups.iter().take(gm.Group as usize).sum();
+                    cores.push((p.EfficiencyClass, first + gm.Mask.trailing_zeros() as usize));
                 }
             }
             off += size;
@@ -489,6 +554,18 @@ pub fn boost_current_thread() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threads_spread_over_processor_groups_by_size() {
+        // two 64-CPU groups, 128 threads: 64 each
+        let g: Vec<usize> = (0..128).map(|t| group_for(t, 128, &[64, 64])).collect();
+        assert_eq!(g.iter().filter(|&&x| x == 0).count(), 64);
+        assert!(g.windows(2).all(|w| w[0] <= w[1]));
+        // unequal groups (e.g. 72 + 48), fewer threads than CPUs
+        let g: Vec<usize> = (0..10).map(|t| group_for(t, 10, &[72, 48])).collect();
+        assert_eq!(g.iter().filter(|&&x| x == 0).count(), 6);
+        assert_eq!(group_for(0, 1, &[8]), 0);
+    }
 
     #[test]
     fn classify_snapdragon_8_gen3() {

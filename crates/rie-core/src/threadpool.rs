@@ -79,6 +79,8 @@ impl ThreadPool {
                 .spawn(move || {
                     if !cores.is_empty() {
                         crate::cpu::pin_current_thread(&cores);
+                    } else {
+                        crate::cpu::spread_over_groups(tid, n);
                     }
                     crate::cpu::boost_current_thread();
                     worker_loop(&inner, tid)
