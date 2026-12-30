@@ -10,7 +10,7 @@
 //! many threads, so [`ThreadPool::decode`] finds the fastest count while generating.
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -178,6 +178,10 @@ impl ThreadPool {
         inner.pending.store(active - 1, Ordering::SeqCst);
         let count = (inner.epoch.load(Ordering::Relaxed) >> COUNT_BITS) + 1;
         inner.epoch.store(count << COUNT_BITS | active as u64, Ordering::SeqCst);
+        // SeqCst alone orders this store before the loads below (and the parking worker's flag
+        // before its second look). QEMU's ARM emulation on x86 lets them pass each other
+        // without an explicit fence, which loses a wake-up now and then.
+        fence(Ordering::SeqCst);
         for tid in 1..active {
             if inner.asleep[tid].0.load(Ordering::SeqCst) {
                 self.workers[tid - 1].unpark();
@@ -255,6 +259,7 @@ fn worker_loop(inner: &Inner, tid: usize) {
                 // Announce, then look again: the owner publishes the epoch before it reads
                 // the flag, so one of the two always sees the other (no lost wake-up).
                 inner.asleep[tid].0.store(true, Ordering::SeqCst);
+                fence(Ordering::SeqCst); // see `run`
                 let e = inner.epoch.load(Ordering::SeqCst);
                 let mine = e != seen && tid < (e & COUNT_MASK) as usize;
                 if !mine && !inner.shutdown.load(Ordering::SeqCst) {
