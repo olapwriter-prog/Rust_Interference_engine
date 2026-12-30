@@ -104,3 +104,44 @@ fn inkling2_engine_restarts_on_a_changed_prefix() {
     let err = reused.logits().iter().zip(fresh.logits()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
     assert!(err < 1e-4, "{err}");
 }
+
+/// The synthetic builder's gpt-oss and Muse Glimmer files (used by downstream trainers)
+/// load, use their features, and give the same logits however the prompt is split.
+#[test]
+fn synthetic_gpt_oss_and_muse_glimmer() {
+    use rie_core::quant::GgmlType;
+    use rie_core::testing::SyntheticSpec;
+    for (arch, wt) in [("gpt-oss", GgmlType::MXFP4), ("gpt-oss", GgmlType::Q8_0), ("muse-glimmer", GgmlType::Q4_0)] {
+        let file = Arc::new(GgufFile::from_bytes(SyntheticSpec::tiny(arch, wt).build()).unwrap());
+        let model = Arc::new(Model::load(file).unwrap());
+        let c = &model.cfg;
+        match arch {
+            "gpt-oss" => {
+                assert!(c.yarn.is_some_and(|y| !y.truncate));
+                assert!(model.layers.iter().all(|l| l.sinks.is_some() && l.bo.is_some()));
+                assert!(c.is_swa(0) && !c.is_swa(1));
+            }
+            _ => {
+                assert!(c.rope_swa_only && c.embd_norm && c.logit_mult == 0.5);
+                assert_eq!((0..4).map(|i| c.is_swa(i)).collect::<Vec<_>>(), [true, true, true, false]);
+                assert!(model.layers.iter().all(|l| l.wgate.is_some()));
+            }
+        }
+        let tokens: Vec<u32> = (0..20).map(|i| 3 + (i * 31 % 300) as u32).collect();
+        let nv = c.n_vocab;
+        let pool = Arc::new(ThreadPool::new(PoolConfig { n_threads: 2, cores: vec![], spin: Duration::from_micros(20) }));
+        let run = |batch: usize| {
+            let mut be = CpuBackend::new(model.clone(), pool.clone(), 64, batch);
+            let mut out = vec![0.0; tokens.len() * nv];
+            for s in (0..tokens.len()).step_by(batch) {
+                let e = (s + batch).min(tokens.len());
+                be.forward(&tokens[s..e], s, true, &mut out[s * nv..e * nv]).unwrap();
+            }
+            out
+        };
+        let (a, b) = (run(20), run(3));
+        assert!(a.iter().all(|v| v.is_finite()));
+        let err = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+        assert!(err < 1e-4, "{arch} {wt:?}: {err}");
+    }
+}

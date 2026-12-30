@@ -151,18 +151,28 @@ impl SyntheticSpec {
             wtype,
             embd_type: if wtype.block_size() > 1 { GgmlType::Q8_0 } else { wtype },
             tied_output: false,
-            qkv_bias: arch == "qwen2",
-            qk_norm: matches!(arch, "qwen3" | "gemma3"),
-            post_norms: matches!(arch, "gemma2" | "gemma3"),
+            qkv_bias: matches!(arch, "qwen2" | "gpt-oss"),
+            qk_norm: matches!(arch, "qwen3" | "gemma3" | "muse-glimmer"),
+            post_norms: matches!(arch, "gemma2" | "gemma3" | "muse-glimmer"),
             fused: arch == "phi3",
-            swa_window: if matches!(arch, "gemma2" | "gemma3") { 5 } else { 0 },
-            n_expert: if matches!(arch, "qwen3moe" | "qwen2moe") { 8 } else { 0 },
+            swa_window: match arch {
+                "gemma2" | "gemma3" | "muse-glimmer" => 5,
+                "gpt-oss" => 8,
+                _ => 0,
+            },
+            n_expert: if matches!(arch, "qwen3moe" | "qwen2moe" | "gpt-oss") { 8 } else { 0 },
             n_expert_used: 2,
             n_ff_exp: 256,
             n_ff_shexp: if arch == "qwen2moe" { 256 } else { 0 },
             chat_template: None,
             seed: 1,
         }
+        .with_layers(if arch == "muse-glimmer" { 4 } else { 2 })
+    }
+
+    fn with_layers(mut self, n: usize) -> Self {
+        self.n_layer = n;
+        self
     }
 
     /// Shapes of popular on-device models (weights are random).
@@ -273,6 +283,20 @@ impl SyntheticSpec {
         if a == "gemma3" {
             w.kv("gemma3.rope.freq_base", Value::F32(1_000_000.0));
         }
+        if a == "gpt-oss" {
+            // YaRN as gpt-oss writes it (HF `truncate: false`), scaled down to the tiny context
+            w.kv("gpt-oss.rope.scaling.type", s("yarn"));
+            w.kv("gpt-oss.rope.scaling.factor", Value::F32(4.0));
+            w.kv("gpt-oss.rope.scaling.original_context_length", Value::U32(32));
+            w.kv("gpt-oss.rope.scaling.yarn_truncate", Value::Bool(false));
+        }
+        if a == "muse-glimmer" {
+            // three sliding-window layers per global one
+            let pat = (0..self.n_layer).map(|i| Value::Bool(i % 4 < 3)).collect();
+            w.kv("muse-glimmer.attention.sliding_window_pattern", Value::Array(pat));
+            w.kv("muse-glimmer.logit_scale", Value::F32(0.5));
+            w.kv("muse-glimmer.final_logit_softcapping", Value::F32(20.0));
+        }
         // vocabulary: <unk> <s> </s> + 256 byte tokens + filler pieces
         let mut tokens = vec!["<unk>".to_string(), "<s>".to_string(), "</s>".to_string()];
         let mut types = vec![Value::I32(2), Value::I32(3), Value::I32(3)];
@@ -362,11 +386,20 @@ impl SyntheticSpec {
                 w.tensor(&p("attn_k_norm.weight"), &[hd], GgmlType::F32, norm(&mut rng, self.head_dim));
             }
             w.tensor(&p("attn_output.weight"), &[qd, e], wt, mat(&mut rng, e, qd, wt));
+            if a == "gpt-oss" {
+                w.tensor(&p("attn_output.bias"), &[e], GgmlType::F32, vec_f32(&mut rng, self.n_embd, 0.1));
+                w.tensor(&p("attn_sinks.weight"), &[self.n_head as u64], GgmlType::F32, vec_f32(&mut rng, self.n_head, 1.0));
+            }
+            if a == "muse-glimmer" {
+                w.tensor(&p("attn_gate.weight"), &[e, qd], wt, mat(&mut rng, qd, e, wt));
+            }
             if self.post_norms {
                 w.tensor(&p("post_attention_norm.weight"), &[e], GgmlType::F32, norm(&mut rng, self.n_embd));
                 w.tensor(&p("post_ffw_norm.weight"), &[e], GgmlType::F32, norm(&mut rng, self.n_embd));
             }
-            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, norm(&mut rng, self.n_embd));
+            // gpt-oss names its pre-FFN norm `post_attention_norm`
+            let ffn_norm = if a == "gpt-oss" { "post_attention_norm.weight" } else { "ffn_norm.weight" };
+            w.tensor(&p(ffn_norm), &[e], GgmlType::F32, norm(&mut rng, self.n_embd));
             if self.n_expert > 0 {
                 let (ne, fx) = (self.n_expert as u64, self.n_ff_exp as u64);
                 // routers are stored as F32 in real MoE GGUFs; larger gain gives a peaked routing
@@ -375,6 +408,12 @@ impl SyntheticSpec {
                 w.tensor(&p("ffn_gate_exps.weight"), &[e, fx, ne], wt, mat(&mut rng, fx * ne, e, wt));
                 w.tensor(&p("ffn_up_exps.weight"), &[e, fx, ne], wt, mat(&mut rng, fx * ne, e, wt));
                 w.tensor(&p("ffn_down_exps.weight"), &[fx, e, ne], wt, mat(&mut rng, e * ne, fx, wt));
+                if a == "gpt-oss" {
+                    w.tensor(&p("ffn_gate_inp.bias"), &[ne], GgmlType::F32, vec_f32(&mut rng, ne as usize, 0.3));
+                    w.tensor(&p("ffn_gate_exps.bias"), &[fx, ne], GgmlType::F32, vec_f32(&mut rng, (fx * ne) as usize, 0.1));
+                    w.tensor(&p("ffn_up_exps.bias"), &[fx, ne], GgmlType::F32, vec_f32(&mut rng, (fx * ne) as usize, 0.1));
+                    w.tensor(&p("ffn_down_exps.bias"), &[e, ne], GgmlType::F32, vec_f32(&mut rng, (e * ne) as usize, 0.1));
+                }
                 if self.n_ff_shexp > 0 {
                     let fs = self.n_ff_shexp as u64;
                     w.tensor(&p("ffn_gate_shexp.weight"), &[e, fs], wt, mat(&mut rng, fs, e, wt));
