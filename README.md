@@ -19,7 +19,7 @@ rie device                                      # SoC clusters, SIMD features, G
 | Matrix multiplies dominate, and phones have int8 dot-product hardware | Weights stay in their ggml block format; activations are quantized to int8 on the fly. Inner loops use **`SDOT`** (Armv8.2 dotprod) and **`SMMLA`** (Armv8.6 i8mm, 2×2 register tiles), detected **at runtime**, so one binary runs the best kernels on every phone, with plain-NEON and scalar fallbacks. |
 | Mixed core types (big.LITTLE / DynamIQ) | Reads `/sys` cluster frequencies, `cpu_capacity` and MIDR registers (Cortex-A5xx/A7xx/X-series, Oryon, …), uses **only performance cores** by default, **pins** worker threads to them, and hands out work **dynamically** so faster cores do more of it. Sets QoS *user-interactive* on iOS. |
 | Hundreds of small parallel regions per token | Custom fork/join pool: workers spin briefly between jobs (sub-µs hand-off) and then sleep on a condvar, so idle phones don't burn battery. Q/K/V and gate/up matmuls each run in a single parallel region. |
-| Prompt processing (prefill) is compute-bound | Batched forward pass: each weight block is unpacked once and reused for 4 tokens (dotprod/AVX2) or 2×2 tiles (i8mm). |
+| Prompt processing (prefill) is compute-bound | Batched forward pass: each weight block is unpacked once and reused for 4 tokens (dotprod/AVX2/SSSE3) or 2×2 tiles (i8mm). |
 | Limited RAM, apps get killed | Zero-copy **mmap** of the GGUF file (the OS can page weights in and out), optional `mlock`, **f16, 8-bit or 4-bit TurboQuant KV cache**, **ring-buffer KV for sliding-window layers** (Gemma 2/3 keep only `window + batch` positions there), and **layer streaming** (`--stream`) for models larger than free RAM. |
 | Long contexts eat RAM and bandwidth | **TurboQuant KV cache** (`--kv turbo4`, [details](docs/turboquant.md)): values are rotated by a random Hadamard transform, centred and stored as 4-bit Lloyd–Max codes; keys stay 8-bit. The cache is 2.5× smaller than f16, perplexity +3.6% on Qwen2.5-0.5B, and 14% faster at a 3k context. Attention never decompresses the cache (int8 byte-shuffle kernels: NEON `tbl`, AVX2 `pshufb`). |
 | Big models | `rie quantize` (F32/F16 → 4-bit) and `rie moefy` (dense → mixture of experts with a calibrated router: only the top-k experts run per token). |
@@ -263,7 +263,7 @@ engine.chat(&[Message::new(Role::User, "Hello")], &GenerateParams::default(), |t
 | `--kv turbo4` | f16 | 8-bit keys + TurboQuant 4-bit values: ~61% less KV memory, +3.6% perplexity, faster at long contexts (GPU backend: uses q8_0). `turbo4-kv` (both 4-bit, 74% less) is experimental: measure your model first |
 | `--stream` | off | Stream layers from flash: run models bigger than free RAM (speed then bound by flash reads) |
 | `--no-pin` | pinning on | Disable if the OS restricts affinity |
-| `RIE_DISABLE=i8mm,dotprod,neon,avx2,simd` | — | Force slower kernels (A/B testing, debugging) |
+| `RIE_DISABLE=i8mm,dotprod,neon,avx2,ssse3,simd` | — | Force slower kernels (A/B testing, debugging) |
 
 ## Correctness testing
 

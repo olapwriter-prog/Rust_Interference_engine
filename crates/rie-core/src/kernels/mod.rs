@@ -4,7 +4,9 @@
 //!   and newer, every Apple A-series since A11) and `SMMLA` (Armv8.6 i8mm — Cortex-X2/A710
 //!   and newer, Snapdragon 8 Gen 1+, Dimensity 9000+, Tensor G2+, Apple A15+) are detected
 //!   at runtime so a single binary runs optimally on old and new devices.
-//! * x86_64 (emulators, ChromeOS, development): AVX2+FMA+F16C.
+//! * x86_64: AVX2+FMA+F16C (Intel since Haswell 2013, AMD since Excavator / Zen), and
+//!   SSSE3 for the CPUs before them (2010–2013 Westmere / Sandy Bridge / Ivy Bridge Xeons,
+//!   Opteron 4100/6100 and Bulldozer / Piledriver).
 //! * Everything else: portable scalar code.
 
 #[cfg(target_arch = "x86_64")]
@@ -12,6 +14,8 @@ pub(crate) mod avx2;
 pub mod matmul;
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod neon;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod ssse3;
 
 use crate::quant::{reference, BlockQ8K, BlockQ8_0, GgmlType, QK, QK_K};
 use std::sync::OnceLock;
@@ -27,6 +31,8 @@ pub struct CpuFeatures {
     pub avx2: bool,
     pub fma: bool,
     pub f16c: bool,
+    /// `pmaddubsw` & co (every x86_64 server CPU since 2010; Intel since 2006).
+    pub ssse3: bool,
 }
 
 impl CpuFeatures {
@@ -46,6 +52,7 @@ impl CpuFeatures {
             f.avx2 = is_x86_feature_detected!("avx2");
             f.fma = is_x86_feature_detected!("fma");
             f.f16c = is_x86_feature_detected!("f16c");
+            f.ssse3 = is_x86_feature_detected!("ssse3");
         }
         // Allow forcing slower paths for testing / A-B benchmarking.
         if let Ok(v) = std::env::var("RIE_DISABLE") {
@@ -59,11 +66,13 @@ impl CpuFeatures {
                         f.i8mm = false;
                     }
                     "avx2" => f.avx2 = false,
+                    "ssse3" => f.ssse3 = false,
                     "simd" => {
                         f.neon = false;
                         f.dotprod = false;
                         f.i8mm = false;
                         f.avx2 = false;
+                        f.ssse3 = false;
                     }
                     _ => {}
                 }
@@ -83,6 +92,12 @@ impl CpuFeatures {
         self.avx2 && self.fma && self.f16c
     }
 
+    /// The SSSE3 int8 kernels: x86 CPUs without the AVX2 set.
+    #[inline]
+    pub(crate) fn x86_ssse3(&self) -> bool {
+        self.ssse3 && !self.x86_simd()
+    }
+
     pub fn describe(&self) -> String {
         let mut v = Vec::new();
         for (on, name) in [
@@ -95,6 +110,7 @@ impl CpuFeatures {
             (self.avx2, "AVX2"),
             (self.fma, "FMA"),
             (self.f16c, "F16C"),
+            (self.ssse3, "SSSE3"),
         ] {
             if on {
                 v.push(name);
@@ -117,6 +133,8 @@ impl CpuFeatures {
             "neon"
         } else if self.x86_simd() {
             "avx2"
+        } else if self.ssse3 {
+            "ssse3"
         } else {
             "scalar"
         }
@@ -160,6 +178,10 @@ pub fn vec_dot(ty: GgmlType, w: &[u8], a: ActRow<'_>, n: usize) -> f32 {
             if f.x86_simd() {
                 return unsafe { avx2::dot_q8_0(w, a) };
             }
+            #[cfg(target_arch = "x86_64")]
+            if f.x86_ssse3() {
+                return unsafe { ssse3::dot_q8_0(w, a) };
+            }
             reference::vec_dot_q8_0(w, a)
         }
         (GgmlType::Q4_0, ActRow::Q8_0(a)) => {
@@ -171,6 +193,10 @@ pub fn vec_dot(ty: GgmlType, w: &[u8], a: ActRow<'_>, n: usize) -> f32 {
             #[cfg(target_arch = "x86_64")]
             if f.x86_simd() {
                 return unsafe { avx2::dot_q4_0(w, a) };
+            }
+            #[cfg(target_arch = "x86_64")]
+            if f.x86_ssse3() {
+                return unsafe { ssse3::dot_q4_0(w, a) };
             }
             reference::vec_dot_q4_0(w, a)
         }
@@ -208,6 +234,10 @@ pub fn vec_dot(ty: GgmlType, w: &[u8], a: ActRow<'_>, n: usize) -> f32 {
             if f.x86_simd() {
                 return unsafe { avx2::dot_q4_k(w, a) };
             }
+            #[cfg(target_arch = "x86_64")]
+            if f.x86_ssse3() {
+                return unsafe { ssse3::dot_q4_k(w, a) };
+            }
             reference::vec_dot_q4_k(w, a)
         }
         (GgmlType::Q5_K, ActRow::Q8K(a)) => {
@@ -227,6 +257,10 @@ pub fn vec_dot(ty: GgmlType, w: &[u8], a: ActRow<'_>, n: usize) -> f32 {
             #[cfg(target_arch = "x86_64")]
             if f.x86_simd() {
                 return unsafe { avx2::dot_q6_k(w, a) };
+            }
+            #[cfg(target_arch = "x86_64")]
+            if f.x86_ssse3() {
+                return unsafe { ssse3::dot_q6_k(w, a) };
             }
             reference::vec_dot_q6_k(w, a)
         }
@@ -286,6 +320,17 @@ pub(crate) fn vec_dot_x4(ty: GgmlType, w: &[u8], a: [ActRow<'_>; 4]) -> Option<[
             }
         };
     }
+    #[cfg(target_arch = "x86_64")]
+    if f.x86_ssse3() {
+        return unsafe {
+            match ty {
+                GgmlType::Q8_0 => Some(ssse3::dot4_q8_0(w, q8_0!())),
+                GgmlType::Q4_0 => Some(ssse3::dot4_q4_0(w, q8_0!())),
+                GgmlType::Q4_K => Some(ssse3::dot4_q4_k(w, q8k!())),
+                _ => None,
+            }
+        };
+    }
     None
 }
 
@@ -294,7 +339,7 @@ pub(crate) fn has_x4(ty: GgmlType) -> bool {
     let f = CpuFeatures::get();
     if cfg!(target_arch = "aarch64") && f.neon {
         matches!(ty, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_K | GgmlType::Q6_K)
-    } else if cfg!(target_arch = "x86_64") && f.x86_simd() {
+    } else if cfg!(target_arch = "x86_64") && (f.x86_simd() || f.ssse3) {
         matches!(ty, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_K)
     } else {
         false

@@ -23,6 +23,10 @@ jobs:
         run: cargo test -p rie-core
         env:
           RIE_DISABLE: simd
+      - name: SSSE3 kernels (x86 CPUs without AVX2, 2010-2013 servers)
+        run: cargo test -p rie-core
+        env:
+          RIE_DISABLE: avx2
       - name: MeMo endpoint (POST /v1/memo)
         run: cargo test --release -p rie-server --test api memo_endpoint
       - name: C API smoke test
