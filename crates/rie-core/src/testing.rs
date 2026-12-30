@@ -444,3 +444,115 @@ impl SyntheticSpec {
         w.to_bytes()
     }
 }
+
+/// The type llama.cpp writes when a row of `cols` values is not a whole number of `ty`'s
+/// blocks (e.g. 896-wide Qwen2.5 rows in a 256-value IQ or K-quant file).
+pub fn fallback_type(ty: GgmlType, cols: usize) -> GgmlType {
+    if cols % ty.block_size() == 0 {
+        return ty;
+    }
+    let f = match ty {
+        GgmlType::Q2_K
+        | GgmlType::Q3_K
+        | GgmlType::IQ1_S
+        | GgmlType::IQ1_M
+        | GgmlType::IQ2_XXS
+        | GgmlType::IQ2_XS
+        | GgmlType::IQ2_S
+        | GgmlType::IQ3_XXS
+        | GgmlType::IQ3_S
+        | GgmlType::IQ4_XS => GgmlType::IQ4_NL,
+        GgmlType::Q4_K => GgmlType::Q5_0,
+        GgmlType::Q5_K => GgmlType::Q5_1,
+        GgmlType::Q6_K => GgmlType::Q8_0,
+        _ => GgmlType::F16,
+    };
+    if cols % f.block_size() == 0 {
+        f
+    } else {
+        GgmlType::F16
+    }
+}
+
+/// Give random blocks of the formats that store an offset the offset a quantizer would:
+/// mid-range, so that a block's values are centred on zero. [`random_weight`] draws scale
+/// and offset independently, which makes whole blocks positive or negative; a model of such
+/// weights maps every input to nearly the same direction, and its gradients are meaningless.
+fn centre_blocks(ty: GgmlType, data: &mut [u8]) {
+    let half = |b: &[u8], o: usize| f16::from_bits(u16::from_le_bytes([b[o], b[o + 1]])).to_f32();
+    for b in data.chunks_exact_mut(ty.block_bytes()) {
+        // (scale offset, offset offset, middle code; the offset is subtracted in K-quants)
+        let (d, m, mid) = match ty {
+            GgmlType::Q4_1 => (0, 2, -7.5),
+            GgmlType::Q5_1 => (0, 2, -15.5),
+            GgmlType::Q2_K => (80, 82, 1.5),
+            GgmlType::Q4_K => (0, 2, 7.5),
+            GgmlType::Q5_K => (0, 2, 15.5),
+            GgmlType::NVFP4 => {
+                // sub-block scales within a factor of two, like neighbouring trained weights
+                b[..4].iter_mut().for_each(|s| *s = *s & 7 | 1 << 3);
+                continue;
+            }
+            _ => return,
+        };
+        let min = f16::from_f32(half(b, d) * mid).to_bits().to_le_bytes();
+        b[m..m + 2].copy_from_slice(&min);
+        match ty {
+            GgmlType::Q2_K => b[..16].iter_mut().for_each(|s| *s = *s & 15 | *s << 4),
+            GgmlType::Q4_K | GgmlType::Q5_K => {
+                // packed 6-bit mins := packed 6-bit scales
+                b.copy_within(4..8, 8);
+                b[12..16].iter_mut().for_each(|s| *s = *s & 15 | *s << 4);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The [`random_weight`] gain at which centred blocks of `ty` have the spread of its F32 and
+/// F16 data (uniform in ±0.1).
+fn calibrated_gain(ty: GgmlType) -> f32 {
+    let (rows, cols) = (16, 1024);
+    let mut data = random_weight(&mut Rng::new(5), ty, rows, cols, 1.0);
+    centre_blocks(ty, &mut data);
+    let mut v = vec![0.0f32; cols];
+    let mut sum = 0.0f32;
+    for r in data.chunks_exact(ty.row_bytes(cols)) {
+        crate::quant::dequantize_row(ty, r, &mut v);
+        sum += v.iter().map(|x| x * x).sum::<f32>();
+    }
+    0.1 / 3f32.sqrt() / (sum / (rows * cols) as f32).sqrt()
+}
+
+/// Rewrite a GGUF with other tensor types, as a mixed quantization (llama.cpp's Q4_K_M,
+/// Unsloth's dynamic UD-* files) would store them. Every weight matrix that is not F32
+/// (norms, routers and SSM tensors stay F32) gets `rule(name)` if it returns a type, with
+/// [`fallback_type`] for rows that do not fit its blocks, and fresh random values of that type
+/// (centred on zero and of one spread whatever the type, like trained weights).
+pub fn retype_gguf(file: &crate::gguf::GgufFile, seed: u64, rule: impl Fn(&str) -> Option<GgmlType>) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    let mut w = GgufWriter::new();
+    let mut keys: Vec<&String> = file.metadata.keys().collect();
+    keys.sort();
+    for k in keys {
+        w.kv(k, file.metadata[k].clone());
+    }
+    for t in &file.tensors {
+        let data = file.tensor_data(t).to_vec();
+        let new_ty = (t.dims.len() >= 2 && t.ty != GgmlType::F32).then(|| rule(&t.name)).flatten();
+        match new_ty {
+            Some(ty) => {
+                let cols = t.dims[0] as usize;
+                let rows = t.dims[1..].iter().product::<u64>() as usize;
+                let ty = fallback_type(ty, cols);
+                let mut data = random_weight(&mut rng, ty, rows, cols, calibrated_gain(ty));
+                centre_blocks(ty, &mut data);
+                w.tensor(&t.name, &t.dims, ty, data);
+            }
+            None => {
+                w.tensor(&t.name, &t.dims, t.ty, data);
+            }
+        }
+    }
+    w.to_bytes()
+}
