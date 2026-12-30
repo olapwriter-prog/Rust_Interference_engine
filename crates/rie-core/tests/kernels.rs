@@ -146,9 +146,9 @@ fn parallel_matmul_matches_naive_for_batches() {
     let pool = ThreadPool::new(PoolConfig { n_threads: 4, cores: vec![], spin: Duration::from_micros(20) });
     let mut rng = Rng::new(42);
     let (rows, k) = (200usize, 512usize);
-    for &ty in &[GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::F16, GgmlType::Q5_0] {
+    for &ty in ALL_TYPES {
         let w = Weight::owned(ty, rows, k, random_weight(&mut rng, ty, rows, k));
-        for &n_tok in &[1usize, 2, 3, 4, 7, 8] {
+        for &n_tok in &[1usize, 2, 3, 4, 7, 8, 13, 45] {
             let x = rng.vec(n_tok * k, 1.0);
             let mut acts = QuantActs::new();
             acts.prepare(&pool, &x, n_tok, k, &formats_for(&[&w]));
@@ -181,5 +181,46 @@ fn parallel_matmul_matches_naive_for_batches() {
             let e = reference_dot(GgmlType::Q8_0, w2.row(r), &x[t * k..(t + 1) * k]);
             assert!((o2[t * 64 + r] - e).abs() < 1e-3);
         }
+    }
+}
+
+/// Blocks decoded by llama.cpp's Python package (`gguf.quants.dequantize`), stored as
+/// `type id, block bytes, block, 256 f32`.
+#[test]
+fn low_bit_formats_decode_like_llama_cpp() {
+    let mut f: &[u8] = include_bytes!("data/low_bit_blocks.bin");
+    let mut seen = std::collections::HashSet::new();
+    while !f.is_empty() {
+        let word = |i: usize| u32::from_le_bytes(f[i..i + 4].try_into().unwrap());
+        let ty = GgmlType::from_id(word(0)).unwrap();
+        let n = word(4) as usize;
+        let (block, values) = f[8..].split_at(n);
+        let mut got = vec![0.0f32; QK_K];
+        dequantize_row(ty, block, &mut got);
+        let want: Vec<f32> = values[..4 * QK_K].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_close(&got, &want, 1e-6, ty.name());
+        seen.insert(ty);
+        f = &values[4 * QK_K..];
+    }
+    assert!(seen.len() >= 10, "{seen:?}");
+}
+
+#[test]
+fn repacking_low_bit_weights_is_lossless() {
+    let mut rng = Rng::new(21);
+    let n = 1024;
+    for &ty in ALL_TYPES.iter().filter(|t| iq::can_repack(**t)) {
+        let w = random_weight(&mut rng, ty, 1, n);
+        let mut packed = vec![0u8; GgmlType::Lut4.row_bytes(n)];
+        iq::repack_row(ty, &w, &mut packed);
+        let (mut a, mut b) = (vec![0.0f32; n], vec![0.0f32; n]);
+        dequantize_row(ty, &w, &mut a);
+        dequantize_row(GgmlType::Lut4, &packed, &mut b);
+        assert_eq!(a, b, "{ty:?}");
+        // and the kernels agree to the last bit
+        let x = rng.vec(n, 1.0);
+        let mut q = vec![BlockQ8K::default(); n / QK_K];
+        quantize_row_q8_k(&x, &mut q);
+        assert_eq!(vec_dot(ty, &w, ActRow::Q8K(&q), n), vec_dot(GgmlType::Lut4, &packed, ActRow::Q8K(&q), n), "{ty:?}");
     }
 }

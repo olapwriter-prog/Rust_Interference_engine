@@ -7,12 +7,13 @@
 //!   the load proportionally to their speed. Several weights can be computed in one
 //!   parallel region (`matmul_multi`) to save fork/join barriers per layer.
 //! * During prompt processing every weight row is loaded once and reused for all tokens
-//!   of the batch (and with `SMMLA` 2×2 register tiles on i8mm CPUs).
+//!   of the batch (with `SMMLA` tiles of 2 rows × 8 tokens on i8mm CPUs and
+//!   tiles of 1 row × 32 tokens on x86).
 
-use super::{has_mmla, has_x4, mmla_2x2, vec_dot, vec_dot_x4, ActRow};
+use super::{has_mmla, has_oct, has_x4, mmla_tile, oct_tile, vec_dot, vec_dot_x4, ActOcts, ActPairs, ActRow, CpuFeatures};
 #[cfg(target_os = "macos")]
 use crate::quant::{dequantize_row, GgmlType};
-use crate::quant::{quantize_row_q8_k, ActFormat, BlockQ8K, BlockQ8_0, QK, QK_K};
+use crate::quant::{quantize_row_q8_k, ActFormat, BlockQ8K, BlockQ8_0, OctQ8K, OctQ8_0, PairQ8K, PairQ8_0, QK, QK_K};
 use crate::tensor::Weight;
 use crate::threadpool::ThreadPool;
 #[cfg(target_os = "macos")]
@@ -128,6 +129,12 @@ pub struct QuantActs {
     f32: Vec<f32>,
     q8_0: Vec<BlockQ8_0>,
     q8k: Vec<BlockQ8K>,
+    /// tokens (0,1), (2,3), … interleaved for `SMMLA` (i8mm CPUs only)
+    pairs_q8_0: Vec<PairQ8_0>,
+    pairs_q8k: Vec<PairQ8K>,
+    /// tokens 0-7, 8-15, … interleaved (x86 only)
+    octs_q8_0: Vec<OctQ8_0>,
+    octs_q8k: Vec<OctQ8K>,
     have: [bool; 3],
 }
 
@@ -142,6 +149,8 @@ impl QuantActs {
         self.n_tok = n_tok;
         self.k = k;
         self.have = [false; 3];
+        let n_pairs = if cfg!(target_arch = "aarch64") && CpuFeatures::get().i8mm { n_tok / 2 } else { 0 };
+        let n_octs = if cfg!(target_arch = "x86_64") && CpuFeatures::get().x86_simd() { n_tok / 8 } else { 0 };
         for &f in formats {
             match f {
                 ActFormat::F32 if !self.have[0] => {
@@ -158,6 +167,24 @@ impl QuantActs {
                         let o = unsafe { std::slice::from_raw_parts_mut(out.get().add(t * nb), nb) };
                         crate::quant::quantize_row_q8_0(&x[t * k..(t + 1) * k], o);
                     });
+                    self.pairs_q8_0.resize(n_pairs * nb, PairQ8_0::ZERO);
+                    let (src, out) = (&self.q8_0, SyncPtr(self.pairs_q8_0.as_mut_ptr()));
+                    pool.for_each(n_pairs, 1, |p, _| {
+                        // SAFETY: each task writes its own `nb` blocks.
+                        let o = unsafe { std::slice::from_raw_parts_mut(out.get().add(p * nb), nb) };
+                        for (i, o) in o.iter_mut().enumerate() {
+                            o.set(&src[2 * p * nb + i], &src[(2 * p + 1) * nb + i]);
+                        }
+                    });
+                    self.octs_q8_0.resize(n_octs * nb, OctQ8_0::ZERO);
+                    let (src, out) = (&self.q8_0, SyncPtr(self.octs_q8_0.as_mut_ptr()));
+                    pool.for_each(n_octs, 1, |p, _| {
+                        // SAFETY: each task writes its own `nb` blocks.
+                        let o = unsafe { std::slice::from_raw_parts_mut(out.get().add(p * nb), nb) };
+                        for (i, o) in o.iter_mut().enumerate() {
+                            (0..8).for_each(|t| o.set(t, &src[(8 * p + t) * nb + i]));
+                        }
+                    });
                     self.have[1] = true;
                 }
                 ActFormat::Q8K if !self.have[2] => {
@@ -168,6 +195,24 @@ impl QuantActs {
                     pool.for_each(n_tok, 1, |t, _| {
                         let o = unsafe { std::slice::from_raw_parts_mut(out.get().add(t * nb), nb) };
                         quantize_row_q8_k(&x[t * k..(t + 1) * k], o);
+                    });
+                    self.pairs_q8k.resize(n_pairs * nb, PairQ8K::ZERO);
+                    let (src, out) = (&self.q8k, SyncPtr(self.pairs_q8k.as_mut_ptr()));
+                    pool.for_each(n_pairs, 1, |p, _| {
+                        // SAFETY: each task writes its own `nb` blocks.
+                        let o = unsafe { std::slice::from_raw_parts_mut(out.get().add(p * nb), nb) };
+                        for (i, o) in o.iter_mut().enumerate() {
+                            o.set(&src[2 * p * nb + i], &src[(2 * p + 1) * nb + i]);
+                        }
+                    });
+                    self.octs_q8k.resize(n_octs * nb, OctQ8K::ZERO);
+                    let (src, out) = (&self.q8k, SyncPtr(self.octs_q8k.as_mut_ptr()));
+                    pool.for_each(n_octs, 1, |p, _| {
+                        // SAFETY: each task writes its own `nb` blocks.
+                        let o = unsafe { std::slice::from_raw_parts_mut(out.get().add(p * nb), nb) };
+                        for (i, o) in o.iter_mut().enumerate() {
+                            (0..8).for_each(|t| o.set(t, &src[(8 * p + t) * nb + i]));
+                        }
                     });
                     self.have[2] = true;
                 }
@@ -196,9 +241,34 @@ impl QuantActs {
         }
     }
 
-    fn q8_0_row(&self, t: usize) -> &[BlockQ8_0] {
-        let nb = self.k / QK;
-        &self.q8_0[t * nb..(t + 1) * nb]
+    /// Token pairs `p .. p + P`.
+    fn pairs<const P: usize>(&self, fmt: ActFormat, p: usize) -> ActPairs<'_, P> {
+        match fmt {
+            ActFormat::Q8_0 => {
+                let nb = self.k / QK;
+                ActPairs::Q8_0(std::array::from_fn(|i| &self.pairs_q8_0[(p + i) * nb..(p + i + 1) * nb]))
+            }
+            ActFormat::Q8K => {
+                let nb = self.k / QK_K;
+                ActPairs::Q8K(std::array::from_fn(|i| &self.pairs_q8k[(p + i) * nb..(p + i + 1) * nb]))
+            }
+            ActFormat::F32 => unreachable!("SMMLA tiles take int8 activations"),
+        }
+    }
+
+    /// Groups `p .. p + M` of 8 tokens.
+    fn octs<const M: usize>(&self, fmt: ActFormat, p: usize) -> ActOcts<'_, M> {
+        match fmt {
+            ActFormat::Q8_0 => {
+                let nb = self.k / QK;
+                ActOcts::Q8_0(std::array::from_fn(|i| &self.octs_q8_0[(p + i) * nb..(p + i + 1) * nb]))
+            }
+            ActFormat::Q8K => {
+                let nb = self.k / QK_K;
+                ActOcts::Q8K(std::array::from_fn(|i| &self.octs_q8k[(p + i) * nb..(p + i + 1) * nb]))
+            }
+            ActFormat::F32 => unreachable!("8-token tiles take int8 activations"),
+        }
     }
 }
 
@@ -245,7 +315,7 @@ pub fn matmul_multi(pool: &ThreadPool, acts: &QuantActs, jobs: &mut [MatmulJob<'
         return;
     }
     let n_tok = acts.n_tok;
-    let n_threads = pool.n_threads();
+    let n_threads = pool.active();
     // Chunking: aim for ~8 chunks per thread per matrix for load balance across
     // big/little cores, but keep chunks ≥ 16 rows to amortise scheduling.
     struct Plan {
@@ -293,37 +363,59 @@ fn compute_rows(w: &Weight, acts: &QuantActs, r0: usize, r1: usize, out: SyncPtr
     let out = out.get();
     let mut r = r0;
     if n_tok >= 2 && has_mmla(w.ty) {
-        // 2×2 SMMLA tiles.
-        while r + 2 <= r1 {
-            let w0 = w.row(r);
-            let w1 = w.row(r + 1);
-            let mut t = 0;
-            while t + 2 <= n_tok {
-                let res = mmla_2x2(w.ty, w0, w1, acts.q8_0_row(t), acts.q8_0_row(t + 1)).unwrap();
-                unsafe {
-                    *out.add(t * ld + r) = res[0];
-                    *out.add((t + 1) * ld + r) = res[1];
-                    *out.add(t * ld + r + 1) = res[2];
-                    *out.add((t + 1) * ld + r + 1) = res[3];
-                }
-                t += 2;
+        let store = |r: usize, p: usize, v: &[f32; 4]| {
+            // SAFETY: tokens 2p, 2p+1 and rows r, r+1 are in range, and only this task writes them.
+            unsafe {
+                *out.add(2 * p * ld + r) = v[0];
+                *out.add((2 * p + 1) * ld + r) = v[1];
+                *out.add(2 * p * ld + r + 1) = v[2];
+                *out.add((2 * p + 1) * ld + r + 1) = v[3];
             }
-            if t < n_tok {
-                let a = acts.row(fmt, t);
-                unsafe {
-                    *out.add(t * ld + r) = vec_dot(w.ty, w0, a, k);
-                    *out.add(t * ld + r + 1) = vec_dot(w.ty, w1, a, k);
+        };
+        let n_pairs = n_tok / 2;
+        while r + 2 <= r1 {
+            let rows = [w.row(r), w.row(r + 1)];
+            let mut p = 0;
+            while p + 4 <= n_pairs {
+                let res = mmla_tile::<4>(w.ty, rows, acts.pairs(fmt, p));
+                res.iter().enumerate().for_each(|(i, v)| store(r, p + i, v));
+                p += 4;
+            }
+            while p < n_pairs {
+                store(r, p, &mmla_tile::<1>(w.ty, rows, acts.pairs(fmt, p))[0]);
+                p += 1;
+            }
+            if n_tok % 2 == 1 {
+                let a = acts.row(fmt, n_tok - 1);
+                for (i, wr) in rows.iter().enumerate() {
+                    unsafe { *out.add((n_tok - 1) * ld + r + i) = vec_dot(w.ty, wr, a, k) };
                 }
             }
             r += 2;
         }
     }
-    // 4-token register tiles: unpack each weight block once for four activation rows.
-    if n_tok >= 4 && has_x4(w.ty) {
+    // Register tiles of 8 and 4 tokens: unpack each weight block once for all of them.
+    let (oct, x4) = (n_tok >= 8 && has_oct(w.ty), has_x4(w.ty));
+    if oct || (n_tok >= 4 && x4) {
         while r < r1 {
             let wr = w.row(r);
             let mut t = 0;
-            while t + 4 <= n_tok {
+            let store = |p: usize, v: &[f32; 8]| {
+                for (i, v) in v.iter().enumerate() {
+                    // SAFETY: tokens 8p .. 8p+8 and row r are in range, and only this task writes them.
+                    unsafe { *out.add((8 * p + i) * ld + r) = *v };
+                }
+            };
+            while oct && t + 32 <= n_tok {
+                let res = oct_tile::<4>(w.ty, wr, acts.octs(fmt, t / 8));
+                res.iter().enumerate().for_each(|(i, v)| store(t / 8 + i, v));
+                t += 32;
+            }
+            while oct && t + 8 <= n_tok {
+                store(t / 8, &oct_tile::<1>(w.ty, wr, acts.octs(fmt, t / 8))[0]);
+                t += 8;
+            }
+            while x4 && t + 4 <= n_tok {
                 let a = [acts.row(fmt, t), acts.row(fmt, t + 1), acts.row(fmt, t + 2), acts.row(fmt, t + 3)];
                 let res = vec_dot_x4(w.ty, wr, a).unwrap();
                 for (k, v) in res.into_iter().enumerate() {

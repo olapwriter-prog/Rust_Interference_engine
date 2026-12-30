@@ -37,6 +37,8 @@ pub fn scale_offsets(ty: GgmlType) -> &'static [usize] {
         GgmlType::Q2_K => &[80, 82],
         GgmlType::Q3_K => &[108],
         GgmlType::Q6_K => &[208],
+        GgmlType::IQ1_S | GgmlType::IQ2_XXS | GgmlType::IQ2_XS | GgmlType::IQ2_S => &[0],
+        GgmlType::IQ3_XXS | GgmlType::IQ3_S | GgmlType::IQ4_NL | GgmlType::IQ4_XS => &[0],
         _ => &[],
     }
 }
@@ -66,8 +68,17 @@ pub fn random_weight(rng: &mut Rng, ty: GgmlType, rows: usize, cols: usize, gain
                     GgmlType::Q4_K => 0.001,
                     GgmlType::Q5_K => 0.0007,
                     GgmlType::Q6_K => 0.0001,
+                    GgmlType::IQ2_XXS | GgmlType::IQ2_XS | GgmlType::IQ2_S | GgmlType::IQ3_XXS | GgmlType::IQ3_S => 0.0005,
+                    GgmlType::IQ4_NL => 0.001,
+                    GgmlType::IQ4_XS => 0.00005,
                     _ => 0.01,
                 };
+            if ty == GgmlType::IQ1_M {
+                // the f16 scale is spread over the top nibbles of the scale words
+                for b in 0..n_blocks {
+                    data[b * bb + 55] = data[b * bb + 55] & 0x0F | 0x10;
+                }
+            }
             for b in 0..n_blocks {
                 for (i, &off) in scale_offsets(ty).iter().enumerate() {
                     let mut v = (rng.f32() * 0.5 + 0.5) * scale;

@@ -466,7 +466,8 @@ impl JsonConstraint {
                     }
                 }
                 let next = match (phase.clone(), b) {
-                    (NumPhase::Sign, b'0') => Some(NumPhase::Int0),
+                    // "-0" reads back as the float -0.0
+                    (NumPhase::Sign, b'0') if !integer => Some(NumPhase::Int0),
                     (NumPhase::Sign, b'1'..=b'9') => Some(NumPhase::Int),
                     (NumPhase::Int, b'0'..=b'9') => Some(NumPhase::Int),
                     (NumPhase::Int0 | NumPhase::Int, b'.') if !integer => Some(NumPhase::Dot),

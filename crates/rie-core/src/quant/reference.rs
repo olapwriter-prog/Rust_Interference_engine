@@ -2,28 +2,20 @@
 //! These define the semantics the SIMD kernels must reproduce and serve as the fallback
 //! on CPUs without NEON/AVX2.
 
-use super::{f16_at, BlockQ8K, BlockQ8_0, GgmlType, QK, QK_K};
-
-#[inline]
-fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
-    if j < 4 {
-        (q[j] & 63, q[j + 4] & 63)
-    } else {
-        ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
-    }
-}
+use super::{f16_at, iq, BlockQ8K, BlockQ8_0, GgmlType, QK, QK_K};
 
 /// Unpack the 12-byte scale/min field of Q4_K/Q5_K into 8 scales and 8 mins.
 #[inline]
 pub fn unpack_k4_scales(q: &[u8]) -> ([u8; 8], [u8; 8]) {
-    let mut sc = [0u8; 8];
-    let mut m = [0u8; 8];
-    for j in 0..8 {
-        let (a, b) = get_scale_min_k4(j, q);
-        sc[j] = a;
-        m[j] = b;
-    }
-    (sc, m)
+    const M6: u32 = 0x3f3f_3f3f;
+    const M4: u32 = 0x0f0f_0f0f;
+    const M2: u32 = 0x0303_0303;
+    let w: [u32; 3] = std::array::from_fn(|i| u32::from_le_bytes([q[4 * i], q[4 * i + 1], q[4 * i + 2], q[4 * i + 3]]));
+    // values 0-3 are the low 6 bits of a byte; 4-7 have 4 bits in the last word, 2 on top of the others
+    let join = |low: u32, high: u32| (low as u64 | (high as u64) << 32).to_le_bytes();
+    let sc = join(w[0] & M6, (w[2] & M4) | ((w[0] >> 6) & M2) << 4);
+    let mn = join(w[1] & M6, ((w[2] >> 4) & M4) | ((w[1] >> 6) & M2) << 4);
+    (sc, mn)
 }
 
 /// Unpack the 12-byte Q3_K scale field into 16 signed scales (already offset by -32).
@@ -123,31 +115,11 @@ pub fn dequantize_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
                 }
             }
         }
-        GgmlType::Q3_K => {
-            let hm = &b[0..32];
-            let q = &b[32..96];
-            let scales = unpack_q3k_scales(&b[96..108]);
-            let d_all = f16_at(b, 108);
-            let mut m = 1u8;
-            let mut is = 0;
-            let mut yi = 0;
-            for n in 0..2 {
-                let q = &q[n * 32..];
-                let mut shift = 0;
-                for _ in 0..4 {
-                    for half in 0..2 {
-                        let dl = d_all * scales[is] as f32;
-                        is += 1;
-                        for l in 0..16 {
-                            let idx = l + 16 * half;
-                            let v = ((q[idx] >> shift) & 3) as i32 - if hm[idx] & m != 0 { 0 } else { 4 };
-                            y[yi] = dl * v as f32;
-                            yi += 1;
-                        }
-                    }
-                    shift += 2;
-                    m <<= 1;
-                }
+        GgmlType::IQ4_NL => {
+            let d = f16_at(b, 0);
+            for j in 0..16 {
+                y[j] = d * iq::IQ4_VALUES[(b[2 + j] & 15) as usize] as f32;
+                y[j + 16] = d * iq::IQ4_VALUES[(b[2 + j] >> 4) as usize] as f32;
             }
         }
         GgmlType::Q4_K => {
@@ -230,6 +202,13 @@ pub fn dequantize_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
             }
         }
         GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::F8_E4M3 => unreachable!("not a block type"),
+        _ => {
+            let (mut v, mut scale) = ([0i8; QK_K], [0i32; 16]);
+            let d = iq::decode_ints(ty, b, &mut v, &mut scale);
+            for (j, o) in y.iter_mut().enumerate() {
+                *o = d * scale[j / 16] as f32 * v[j] as f32;
+            }
+        }
     }
 }
 
@@ -439,6 +418,16 @@ pub fn vec_dot_q6_k(w: &[u8], a: &[BlockQ8K]) -> f32 {
 }
 
 /// Generic (slow) path for Q2_K/Q3_K: dequantize the weight block and dot in f32.
+pub fn vec_dot_iq4_nl(w: &[u8], a: &[BlockQ8_0]) -> f32 {
+    let mut sum = 0.0f32;
+    for (b, ab) in w.chunks_exact(18).zip(a) {
+        let v = |c: u8| iq::IQ4_VALUES[(c & 15) as usize] as i32;
+        let s: i32 = (0..16).map(|j| v(b[2 + j]) * ab.qs[j] as i32 + v(b[2 + j] >> 4) * ab.qs[j + 16] as i32).sum();
+        sum += f16_at(b, 0) * ab.d * s as f32;
+    }
+    sum
+}
+
 pub fn vec_dot_k_generic(ty: GgmlType, w: &[u8], a: &[BlockQ8K]) -> f32 {
     let bb = ty.block_bytes();
     let mut tmp = [0.0f32; QK_K];
@@ -452,4 +441,32 @@ pub fn vec_dot_k_generic(ty: GgmlType, w: &[u8], a: &[BlockQ8K]) -> f32 {
         sum += s * ab.d;
     }
     sum
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+        if j < 4 {
+            (q[j] & 63, q[j + 4] & 63)
+        } else {
+            ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
+        }
+    }
+
+    #[test]
+    fn k4_scales_match_the_bitwise_definition() {
+        let mut x = 1u32;
+        for _ in 0..1000 {
+            let q: [u8; 12] = std::array::from_fn(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (x >> 24) as u8
+            });
+            let (sc, mn) = unpack_k4_scales(&q);
+            for j in 0..8 {
+                assert_eq!((sc[j], mn[j]), get_scale_min_k4(j, &q), "{q:?} {j}");
+            }
+        }
+    }
 }

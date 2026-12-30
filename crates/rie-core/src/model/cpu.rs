@@ -47,6 +47,7 @@ impl KvType {
 /// Per-layer KV storage, layout `[kv_head][slot][head_dim]`, as f16 bits (`k`/`v`) or as
 /// Q8_0 blocks (`kq`/`vq`, `head_dim / 32 * 34` bytes per row).
 /// Sliding-window layers use a ring buffer of `window + max_batch` slots.
+#[derive(Clone)]
 struct LayerCache {
     k: Vec<u16>,
     v: Vec<u16>,
@@ -124,6 +125,9 @@ pub struct CpuBackend {
     hidden_rows: usize,
     /// layer streaming (see [`CpuBackend::set_streaming`])
     stream: bool,
+    /// Layers in the order they run, with the KV cache each run uses. Normally every layer
+    /// once (see [`CpuBackend::set_layer_order`]).
+    order: Vec<(usize, usize)>,
     /// Optional LoRA adapter (`adapter.gguf`) applied on top of frozen projections.
     lora: Option<Arc<LoraAdapter>>,
     /// per-layer feed-forward inputs, recorded for calibration (see [`CpuBackend::capture_ffn_inputs`])
@@ -308,6 +312,7 @@ impl CpuBackend {
             acts: QuantActs::new(),
             hidden_rows: 0,
             stream: false,
+            order: (0..model.layers.len()).map(|i| (i, i)).collect(),
             lora: None,
             ffn_capture: None,
             expert_stream: None,
@@ -432,6 +437,36 @@ impl CpuBackend {
         self.ffn_capture.take().unwrap_or_default()
     }
 
+    /// Run the model's layers in this order; layers may be used again or left out. Every
+    /// further run of a layer gets a KV cache of its own. Clears nothing: evaluate prompts
+    /// from position 0 afterwards.
+    pub fn set_layer_order(&mut self, order: &[usize]) -> Result<()> {
+        let c = &self.model.cfg;
+        let n = self.model.layers.len();
+        if c.hc.is_some() || c.delta.is_some() {
+            bail!(Unsupported, "layers with recurrent state or hyper-connections cannot be reordered");
+        }
+        if self.stream || self.expert_stream.is_some() {
+            bail!(Unsupported, "layers cannot be reordered while streaming weights");
+        }
+        if order.is_empty() || order.iter().any(|&l| l >= n) {
+            bail!(Runtime, "layer order must name layers 0 to {}", n - 1);
+        }
+        self.cache.truncate(n);
+        let mut used = vec![false; n];
+        self.order.clear();
+        for &l in order {
+            let slot = if std::mem::replace(&mut used[l], true) {
+                self.cache.push(self.cache[l].clone());
+                self.cache.len() - 1
+            } else {
+                l
+            };
+            self.order.push((l, slot));
+        }
+        Ok(())
+    }
+
     pub fn kv_type(&self) -> KvType {
         self.cache.first().map(|c| c.ty).unwrap_or_default()
     }
@@ -493,7 +528,8 @@ impl CpuBackend {
             let emb = self.x[..n * e].to_vec();
             self.predict_first_layers(&emb, n);
         }
-        for (il, lw) in model.layers.iter().enumerate() {
+        for (il, slot) in self.order.clone() {
+            let lw = &model.layers[il];
             self.advise_around(il);
             let lora_arc = self.lora.clone();
             let lora_ref = lora_arc.as_deref();
@@ -517,7 +553,7 @@ impl CpuBackend {
                     layer_lora,
                 );
             } else {
-                self.full_attention(il, n, pos0, None);
+                self.full_attention(il, slot, n, pos0, None);
             }
             if let Some(w) = &lw.post_attn_norm {
                 for t in 0..n {
@@ -695,7 +731,7 @@ impl CpuBackend {
                     Some(qw) => self.qsa_select(il, qw, n, pos0),
                     None => None,
                 };
-                self.full_attention(il, n, pos0, sel.as_deref());
+                self.full_attention(il, il, n, pos0, sel.as_deref());
             }
             hc_combine(&mut self.x[..n * hd_all], &self.o[..n * e], &self.hc.inj[..n * nh], n, nh, e);
 
@@ -965,7 +1001,7 @@ impl CpuBackend {
     /// the block input from `self.xn`, appends K/V to the cache and writes the output
     /// projection into `self.o`. `sel` lists, per token, the positions it attends to (QSA);
     /// `None` is causal attention over every earlier position.
-    fn full_attention(&mut self, il: usize, n: usize, pos0: usize, sel: Option<&[Vec<u32>]>) {
+    fn full_attention(&mut self, il: usize, slot: usize, n: usize, pos0: usize, sel: Option<&[Vec<u32>]>) {
         let model = self.model.clone();
         let c = &model.cfg;
         let lw = &model.layers[il];
@@ -1043,7 +1079,7 @@ impl CpuBackend {
             }
         }
         // Append K/V to the cache.
-        let lc = &mut self.cache[il];
+        let lc = &mut self.cache[slot];
         let turbo = matches!(lc.ty, KvType::Turbo4 | KvType::Turbo4Kv);
         let mut scratch = vec![0.0f32; if turbo { hd } else { 0 }];
         let mut centered = scratch.clone();
@@ -1113,7 +1149,7 @@ impl CpuBackend {
             c.attn_softcap,
             lw.sinks.as_deref(),
             &self.q,
-            &self.cache[il],
+            &self.cache[slot],
             &mut self.att,
             &mut self.scores,
             self.n_ctx,
@@ -1145,7 +1181,9 @@ impl CpuBackend {
 
 impl Backend for CpuBackend {
     fn name(&self) -> String {
-        format!("CPU ({} threads, {})", self.pool.n_threads(), crate::kernels::CpuFeatures::get().kernel_name())
+        let (batch, decode) = self.pool.thread_split();
+        let threads = if batch == decode { format!("{batch}") } else { format!("{batch}/{decode}") };
+        format!("CPU ({threads} threads, {})", crate::kernels::CpuFeatures::get().kernel_name())
     }
     fn max_batch(&self) -> usize {
         self.max_batch
@@ -1162,7 +1200,15 @@ impl Backend for CpuBackend {
             if self.lora.is_some() {
                 bail!(Unsupported, "LoRA adapters on Inkling 2 models");
             }
-            return m.forward(&self.model, &self.pool, st, tokens, pos, all_logits, logits);
+            let pool = self.pool.clone();
+            if tokens.len() == 1 {
+                return pool.decode(|| m.forward(&self.model, &pool, st, tokens, pos, all_logits, logits));
+            }
+            return m.forward(&self.model, &pool, st, tokens, pos, all_logits, logits);
+        }
+        if tokens.len() == 1 {
+            let pool = self.pool.clone();
+            return pool.decode(|| self.forward_impl(tokens, pos, all_logits, logits));
         }
         self.forward_impl(tokens, pos, all_logits, logits)
     }
@@ -1171,6 +1217,9 @@ impl Backend for CpuBackend {
             return (!st.hidden.is_empty()).then_some(&st.hidden[..]);
         }
         (self.hidden_rows > 0).then(|| &self.xn[..self.hidden_rows * self.model.cfg.n_embd])
+    }
+    fn set_layer_order(&mut self, order: &[usize]) -> Result<()> {
+        CpuBackend::set_layer_order(self, order)
     }
     fn set_lora(&mut self, lora: Option<Arc<LoraAdapter>>) -> Result<()> {
         CpuBackend::set_lora(self, lora);

@@ -641,6 +641,44 @@ impl Model {
         }
     }
 
+    /// Matrices worth repacking to [`GgmlType::Lut4`]: the low-bit ones every token uses.
+    fn repackable(&mut self) -> Vec<&mut Weight> {
+        let mut v = vec![&mut self.output];
+        for l in &mut self.layers {
+            v.extend([&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo]);
+            let blocks: Vec<&mut DenseFfn> = match &mut l.ffn {
+                Ffn::Dense(d) => vec![d],
+                Ffn::Moe(m) => m.experts.iter_mut().chain(m.shared.iter_mut()).collect(),
+            };
+            v.extend(blocks.into_iter().flat_map(|d| [&mut d.gate, &mut d.up, &mut d.down]));
+        }
+        v.retain(|w| w.rows > 0 && crate::quant::iq::can_repack(w.ty));
+        v
+    }
+
+    /// RAM that [`Model::repack_low_bit`] would allocate.
+    pub fn repack_bytes(&mut self) -> usize {
+        self.repackable().iter().map(|w| w.rows * GgmlType::Lut4.row_bytes(w.cols)).sum()
+    }
+
+    /// Copy IQ1/IQ2/IQ3/Q3_K matrices to a 4-bit table format that decodes several times
+    /// faster. Lossless, but takes [`Model::repack_bytes`] of RAM instead of file-backed
+    /// pages. Returns that size.
+    pub fn repack_low_bit(&mut self) -> usize {
+        let bytes = self.repack_bytes();
+        let todo = std::sync::Mutex::new(self.repackable());
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| loop {
+                    let Some(w) = todo.lock().unwrap().pop() else { break };
+                    *w = w.repacked();
+                });
+            }
+        });
+        bytes
+    }
+
     /// Total bytes of weights (as stored).
     pub fn weight_bytes(&self) -> usize {
         let mut n = self.token_embd.size_bytes();
@@ -701,6 +739,10 @@ pub trait Backend: Send {
         None
     }
     /// Attach or clear an adapter (`adapter.gguf`) for LoRA inference.
+    /// Change the order layers run in (CPU backend only).
+    fn set_layer_order(&mut self, _order: &[usize]) -> Result<()> {
+        bail!(Unsupported, "this backend cannot reorder layers")
+    }
     fn set_lora(&mut self, lora: Option<Arc<crate::lora::LoraAdapter>>) -> Result<()> {
         if lora.is_some() {
             bail!(Unsupported, "LoRA adapters are only supported on the CPU backend");

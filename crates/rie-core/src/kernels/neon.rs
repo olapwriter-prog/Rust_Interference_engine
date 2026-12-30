@@ -7,7 +7,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use super::CpuFeatures;
-use crate::quant::{reference::unpack_k4_scales, BlockQ8K, BlockQ8_0, QK};
+use crate::quant::{iq, reference::unpack_k4_scales, BlockQ8K, BlockQ8_0, GgmlType, PairQ8K, PairQ8_0, QK};
 use std::arch::aarch64::*;
 use std::arch::asm;
 
@@ -31,6 +31,23 @@ pub fn fp16_to_f32(bits: u16) -> f32 {
 #[inline(always)]
 unsafe fn ld_f16(p: *const u8) -> f32 {
     fp16_to_f32(u16::from_le_bytes([*p, *p.add(1)]))
+}
+
+/// How far ahead the one-token kernels fetch weights: they stream the whole model from memory.
+/// Apple's cores are faster without (Q4_K on an M4: 62 against 50 billion weights/s).
+const AHEAD: usize = 2048;
+
+/// Fetch the `n` bytes that lie [`AHEAD`] of `p`.
+#[inline(always)]
+unsafe fn prefetch(p: *const u8, n: usize) {
+    if cfg!(target_vendor = "apple") {
+        return;
+    }
+    for l in 0..n.div_ceil(64) {
+        // a hint: addresses past the end are fine
+        let q = p.wrapping_add(AHEAD + 64 * l);
+        core::arch::asm!("prfm pldl1keep, [{q}]", q = in(reg) q, options(nostack, preserves_flags, readonly));
+    }
 }
 
 pub(crate) trait I8Dot {
@@ -102,6 +119,7 @@ gen_variants! {
     dot_q4_1(w: &[u8], a: &[BlockQ8_0]) -> f32;
     dot_q5_0(w: &[u8], a: &[BlockQ8_0]) -> f32;
     dot_q5_1(w: &[u8], a: &[BlockQ8_0]) -> f32;
+    dot_iq4_nl(w: &[u8], a: &[BlockQ8_0]) -> f32;
     dot_q4_k(w: &[u8], a: &[BlockQ8K]) -> f32;
     dot_q5_k(w: &[u8], a: &[BlockQ8K]) -> f32;
     dot_q6_k(w: &[u8], a: &[BlockQ8K]) -> f32;
@@ -157,7 +175,7 @@ mod generic {
     }
 
     #[inline(always)]
-    unsafe fn q4_unpack(p: *const u8, offset8: bool) -> (int8x16_t, int8x16_t) {
+    pub(super) unsafe fn q4_unpack(p: *const u8, offset8: bool) -> (int8x16_t, int8x16_t) {
         let v = vld1q_u8(p);
         let lo = vreinterpretq_s8_u8(vandq_u8(v, vdupq_n_u8(0x0F)));
         let hi = vreinterpretq_s8_u8(vshrq_n_u8(v, 4));
@@ -227,6 +245,77 @@ mod generic {
     }
 
     #[inline(always)]
+    pub(super) unsafe fn iq4_unpack(p: *const u8) -> (int8x16_t, int8x16_t) {
+        let lut = vld1q_s8(iq::IQ4_VALUES.as_ptr());
+        let v = vld1q_u8(p);
+        (vqtbl1q_s8(lut, vandq_u8(v, vdupq_n_u8(15))), vqtbl1q_s8(lut, vshrq_n_u8(v, 4)))
+    }
+
+    #[inline(always)]
+    pub unsafe fn dot_iq4_nl<D: I8Dot>(w: &[u8], a: &[BlockQ8_0]) -> f32 {
+        let wp = w.as_ptr();
+        let mut acc = vdupq_n_f32(0.0);
+        for (i, ab) in a.iter().enumerate() {
+            let b = wp.add(i * 18);
+            let (l, h) = iq4_unpack(b.add(2));
+            let p = D::dot(D::dot(vdupq_n_s32(0), l, vld1q_s8(ab.qs.as_ptr())), h, vld1q_s8(ab.qs.as_ptr().add(16)));
+            acc = vmlaq_n_f32(acc, vcvtq_f32_s32(p), ld_f16(b) * ab.d);
+        }
+        vaddvq_f32(acc)
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn q5_0_unpack(b: *const u8) -> (int8x16_t, int8x16_t) {
+        let qh = u32::from_le_bytes([*b.add(2), *b.add(3), *b.add(4), *b.add(5)]);
+        let (h0, h1) = q5_high(qh);
+        let v = vld1q_u8(b.add(6));
+        let lo = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(v, vdupq_n_u8(0xF)), h0)), vdupq_n_s8(16));
+        let hi = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(v, 4), h1)), vdupq_n_s8(16));
+        (lo, hi)
+    }
+
+    /// 64 values of a Q5_K block (`j` = 0..4).
+    #[inline(always)]
+    pub(super) unsafe fn q5_k_unpack(b: *const u8, j: usize) -> [int8x16_t; 4] {
+        let m4 = vdupq_n_u8(0xF);
+        let shift = vdupq_n_s8(-2 * j as i8);
+        let qh0 = vshlq_u8(vld1q_u8(b.add(16)), shift);
+        let qh1 = vshlq_u8(vld1q_u8(b.add(32)), shift);
+        let q0 = vld1q_u8(b.add(48 + 32 * j));
+        let q1 = vld1q_u8(b.add(64 + 32 * j));
+        let bit0 = |h: uint8x16_t| vshlq_n_u8(vandq_u8(h, vdupq_n_u8(1)), 4);
+        let bit1 = |h: uint8x16_t| vshlq_n_u8(vandq_u8(h, vdupq_n_u8(2)), 3);
+        [
+            vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q0, m4), bit0(qh0))),
+            vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q1, m4), bit0(qh1))),
+            vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q0, 4), bit1(qh0))),
+            vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q1, 4), bit1(qh1))),
+        ]
+    }
+
+    /// 128 values of a Q6_K block (`n` = 0..2).
+    #[inline(always)]
+    pub(super) unsafe fn q6_k_unpack(b: *const u8, n: usize) -> [int8x16_t; 8] {
+        let m4 = vdupq_n_u8(0xF);
+        let m3 = vdupq_n_u8(3);
+        let ql = b.add(64 * n);
+        let qh0 = vld1q_u8(b.add(128 + 32 * n));
+        let qh1 = vld1q_u8(b.add(144 + 32 * n));
+        let q = [vld1q_u8(ql), vld1q_u8(ql.add(16)), vld1q_u8(ql.add(32)), vld1q_u8(ql.add(48))];
+        let mk = |lo: uint8x16_t, hi: uint8x16_t| vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo, vshlq_n_u8(hi, 4))), vdupq_n_s8(32));
+        [
+            mk(vandq_u8(q[0], m4), vandq_u8(qh0, m3)),
+            mk(vandq_u8(q[1], m4), vandq_u8(qh1, m3)),
+            mk(vandq_u8(q[2], m4), vandq_u8(vshrq_n_u8(qh0, 2), m3)),
+            mk(vandq_u8(q[3], m4), vandq_u8(vshrq_n_u8(qh1, 2), m3)),
+            mk(vshrq_n_u8(q[0], 4), vandq_u8(vshrq_n_u8(qh0, 4), m3)),
+            mk(vshrq_n_u8(q[1], 4), vandq_u8(vshrq_n_u8(qh1, 4), m3)),
+            mk(vshrq_n_u8(q[2], 4), vshrq_n_u8(qh0, 6)),
+            mk(vshrq_n_u8(q[3], 4), vshrq_n_u8(qh1, 6)),
+        ]
+    }
+
+    #[inline(always)]
     pub unsafe fn dot_q5_0<D: I8Dot>(w: &[u8], a: &[BlockQ8_0]) -> f32 {
         let wp = w.as_ptr();
         let mut acc = vdupq_n_f32(0.0);
@@ -280,6 +369,7 @@ mod generic {
         let mut sum = 0.0f32;
         for (i, ab) in a.iter().enumerate() {
             let b = wp.add(i * 144);
+            super::prefetch(b, 144);
             let d = ld_f16(b) * ab.d;
             let dmin = ld_f16(b.add(2)) * ab.d;
             let (sc, mn) = unpack_k4_scales(std::slice::from_raw_parts(b.add(4), 12));
@@ -314,6 +404,7 @@ mod generic {
         let mut sum = 0.0f32;
         for (i, ab) in a.iter().enumerate() {
             let b = wp.add(i * 176);
+            super::prefetch(b, 176);
             let d = ld_f16(b) * ab.d;
             let dmin = ld_f16(b.add(2)) * ab.d;
             let (sc, mn) = unpack_k4_scales(std::slice::from_raw_parts(b.add(4), 12));
@@ -354,6 +445,7 @@ mod generic {
         let mut sum = 0.0f32;
         for (i, ab) in a.iter().enumerate() {
             let b = wp.add(i * 210);
+            super::prefetch(b, 210);
             let d = ld_f16(b.add(208)) * ab.d;
             let sc = b.add(192) as *const i8;
             let mut sumi = 0i32;
@@ -391,7 +483,8 @@ mod generic {
 }
 
 // ---------------------------------------------------------------------------------------
-// i8mm 2x2 tiles (prompt processing).
+// i8mm tiles (prompt processing): two weight rows × up to eight tokens. Activations come
+// already interleaved in pairs, and each weight block is unpacked once for all tokens.
 // ---------------------------------------------------------------------------------------
 
 #[inline(always)]
@@ -403,72 +496,473 @@ unsafe fn zip_hi(a: int8x16_t, b: int8x16_t) -> int8x16_t {
     vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(a), vreinterpretq_s64_s8(b)))
 }
 
+/// `(BYTES, unpack)` of a 32-value block whose scale is an f16 at offset 0.
+trait Block32 {
+    const BYTES: usize;
+    unsafe fn unpack(p: *const u8) -> (int8x16_t, int8x16_t);
+}
+struct B8;
+struct B4Nl;
+struct B4;
+struct B5;
+impl Block32 for B8 {
+    const BYTES: usize = 34;
+    #[inline(always)]
+    unsafe fn unpack(p: *const u8) -> (int8x16_t, int8x16_t) {
+        (vld1q_s8(p.add(2) as *const i8), vld1q_s8(p.add(18) as *const i8))
+    }
+}
+impl Block32 for B4 {
+    const BYTES: usize = 18;
+    #[inline(always)]
+    unsafe fn unpack(p: *const u8) -> (int8x16_t, int8x16_t) {
+        generic::q4_unpack(p.add(2), true)
+    }
+}
+impl Block32 for B4Nl {
+    const BYTES: usize = 18;
+    #[inline(always)]
+    unsafe fn unpack(p: *const u8) -> (int8x16_t, int8x16_t) {
+        generic::iq4_unpack(p.add(2))
+    }
+}
+impl Block32 for B5 {
+    const BYTES: usize = 22;
+    #[inline(always)]
+    unsafe fn unpack(p: *const u8) -> (int8x16_t, int8x16_t) {
+        generic::q5_0_unpack(p)
+    }
+}
+
+/// Two weight rows × `P` token pairs of 32-value blocks.
 #[inline(always)]
-unsafe fn mmla_block(x0a: int8x16_t, x0b: int8x16_t, x1a: int8x16_t, x1b: int8x16_t, a0: &BlockQ8_0, a1: &BlockQ8_0) -> int32x4_t {
-    let y0a = vld1q_s8(a0.qs.as_ptr());
-    let y0b = vld1q_s8(a0.qs.as_ptr().add(16));
-    let y1a = vld1q_s8(a1.qs.as_ptr());
-    let y1b = vld1q_s8(a1.qs.as_ptr().add(16));
-    let mut s = vdupq_n_s32(0);
-    s = smmla(s, zip_lo(x0a, x1a), zip_lo(y0a, y1a));
-    s = smmla(s, zip_hi(x0a, x1a), zip_hi(y0a, y1a));
-    s = smmla(s, zip_lo(x0b, x1b), zip_lo(y0b, y1b));
-    s = smmla(s, zip_hi(x0b, x1b), zip_hi(y0b, y1b));
-    s
-}
-
-#[target_feature(enable = "neon,i8mm")]
-pub unsafe fn mmla_q8_0(w0: &[u8], w1: &[u8], a0: &[BlockQ8_0], a1: &[BlockQ8_0]) -> [f32; 4] {
-    let nb = a0.len();
-    let mut acc = vdupq_n_f32(0.0);
+unsafe fn tile32<B: Block32, const P: usize>(w: [&[u8]; 2], a: [&[PairQ8_0]; P]) -> [[f32; 4]; P] {
+    let nb = a[0].len();
+    debug_assert!(w[0].len() >= nb * B::BYTES && w[1].len() >= nb * B::BYTES);
+    let mut acc = [vdupq_n_f32(0.0); P];
     for i in 0..nb {
-        let p0 = w0.as_ptr().add(i * 34);
-        let p1 = w1.as_ptr().add(i * 34);
-        let s = mmla_block(
-            vld1q_s8(p0.add(2) as *const i8),
-            vld1q_s8(p0.add(18) as *const i8),
-            vld1q_s8(p1.add(2) as *const i8),
-            vld1q_s8(p1.add(18) as *const i8),
-            &a0[i],
-            &a1[i],
-        );
-        let d0 = ld_f16(p0);
-        let d1 = ld_f16(p1);
-        let scale = [d0 * a0[i].d, d0 * a1[i].d, d1 * a0[i].d, d1 * a1[i].d];
-        acc = vmlaq_f32(acc, vcvtq_f32_s32(s), vld1q_f32(scale.as_ptr()));
+        let p0 = w[0].as_ptr().add(i * B::BYTES);
+        let p1 = w[1].as_ptr().add(i * B::BYTES);
+        let (l0, h0) = B::unpack(p0);
+        let (l1, h1) = B::unpack(p1);
+        let x = [zip_lo(l0, l1), zip_hi(l0, l1), zip_lo(h0, h1), zip_hi(h0, h1)];
+        let dw = vcombine_f32(vdup_n_f32(ld_f16(p0)), vdup_n_f32(ld_f16(p1)));
+        for t in 0..P {
+            let ab = a[t].get_unchecked(i);
+            let q = ab.qs.as_ptr();
+            let mut s = smmla(vdupq_n_s32(0), x[0], vld1q_s8(q));
+            s = smmla(s, x[1], vld1q_s8(q.add(16)));
+            s = smmla(s, x[2], vld1q_s8(q.add(32)));
+            s = smmla(s, x[3], vld1q_s8(q.add(48)));
+            acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(s), vmulq_f32(dw, vld1q_f32(ab.d.as_ptr())));
+        }
     }
-    let mut out = [0.0f32; 4];
-    vst1q_f32(out.as_mut_ptr(), acc);
+    let mut out = [[0.0f32; 4]; P];
+    for t in 0..P {
+        vst1q_f32(out[t].as_mut_ptr(), acc[t]);
+    }
     out
 }
 
-#[target_feature(enable = "neon,i8mm")]
-pub unsafe fn mmla_q4_0(w0: &[u8], w1: &[u8], a0: &[BlockQ8_0], a1: &[BlockQ8_0]) -> [f32; 4] {
-    let nb = a0.len();
-    let m4 = vdupq_n_u8(0xF);
-    let s8 = vdupq_n_s8(8);
-    let mut acc = vdupq_n_f32(0.0);
-    for i in 0..nb {
-        let p0 = w0.as_ptr().add(i * 18);
-        let p1 = w1.as_ptr().add(i * 18);
-        let v0 = vld1q_u8(p0.add(2));
-        let v1 = vld1q_u8(p1.add(2));
-        let s = mmla_block(
-            vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v0, m4)), s8),
-            vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v0, 4)), s8),
-            vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v1, m4)), s8),
-            vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v1, 4)), s8),
-            &a0[i],
-            &a1[i],
-        );
-        let d0 = ld_f16(p0);
-        let d1 = ld_f16(p1);
-        let scale = [d0 * a0[i].d, d0 * a1[i].d, d1 * a0[i].d, d1 * a1[i].d];
-        acc = vmlaq_f32(acc, vcvtq_f32_s32(s), vld1q_f32(scale.as_ptr()));
+/// A decoded 256-value block: 16 vectors with a scale and (some formats) a min per vector.
+pub(crate) struct Decoded {
+    v: [int8x16_t; 16],
+    sc: [i32; 16],
+    mn: Option<[i16; 16]>,
+    d: f32,
+    dmin: f32,
+}
+
+pub(crate) trait BlockK {
+    const BYTES: usize;
+    unsafe fn decode(b: *const u8) -> Decoded;
+}
+pub(crate) struct K2;
+pub(crate) struct K3;
+struct K4;
+struct K5;
+struct K6;
+pub(crate) struct Lut4;
+pub(crate) struct Iq4Xs;
+/// Codebook formats, by ggml type id.
+pub(crate) struct Iq<const ID: u32>;
+
+/// Header shared by Q4_K and Q5_K: two scales and eight 6-bit (scale, min) pairs.
+#[inline(always)]
+unsafe fn k45_header(b: *const u8) -> ([i32; 16], [i16; 16], f32, f32) {
+    let (sc, mn) = unpack_k4_scales(std::slice::from_raw_parts(b.add(4), 12));
+    (std::array::from_fn(|k| sc[k / 2] as i32), std::array::from_fn(|k| mn[k / 2] as i16), ld_f16(b), ld_f16(b.add(2)))
+}
+
+impl BlockK for K4 {
+    const BYTES: usize = 144;
+    #[inline(always)]
+    unsafe fn decode(b: *const u8) -> Decoded {
+        let (sc, mn, d, dmin) = k45_header(b);
+        let mut v = [vdupq_n_s8(0); 16];
+        for j in 0..4 {
+            let (l0, h0) = generic::q4_unpack(b.add(16 + 32 * j), false);
+            let (l1, h1) = generic::q4_unpack(b.add(32 + 32 * j), false);
+            v[4 * j] = l0;
+            v[4 * j + 1] = l1;
+            v[4 * j + 2] = h0;
+            v[4 * j + 3] = h1;
+        }
+        Decoded { v, sc, mn: Some(mn), d, dmin }
     }
-    let mut out = [0.0f32; 4];
-    vst1q_f32(out.as_mut_ptr(), acc);
+}
+impl BlockK for K5 {
+    const BYTES: usize = 176;
+    #[inline(always)]
+    unsafe fn decode(b: *const u8) -> Decoded {
+        let (sc, mn, d, dmin) = k45_header(b);
+        let mut v = [vdupq_n_s8(0); 16];
+        for j in 0..4 {
+            let q = generic::q5_k_unpack(b, j);
+            v[4 * j..4 * j + 4].copy_from_slice(&q);
+        }
+        Decoded { v, sc, mn: Some(mn), d, dmin }
+    }
+}
+impl BlockK for K6 {
+    const BYTES: usize = 210;
+    #[inline(always)]
+    unsafe fn decode(b: *const u8) -> Decoded {
+        let mut v = [vdupq_n_s8(0); 16];
+        for n in 0..2 {
+            v[8 * n..8 * n + 8].copy_from_slice(&generic::q6_k_unpack(b, n));
+        }
+        let sp = b.add(192) as *const i8;
+        Decoded { v, sc: std::array::from_fn(|k| *sp.add(k) as i32), mn: None, d: ld_f16(b.add(208)), dmin: 0.0 }
+    }
+}
+
+impl BlockK for K2 {
+    const BYTES: usize = 84;
+    #[inline(always)]
+    unsafe fn decode(b: *const u8) -> Decoded {
+        let m3 = vdupq_n_u8(3);
+        let mut v = [vdupq_n_s8(0); 16];
+        for n in 0..2 {
+            for h in 0..2 {
+                let q = vld1q_u8(b.add(16 + 32 * n + 16 * h));
+                v[8 * n + h] = vreinterpretq_s8_u8(vandq_u8(q, m3));
+                v[8 * n + 2 + h] = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q, 2), m3));
+                v[8 * n + 4 + h] = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(q, 4), m3));
+                v[8 * n + 6 + h] = vreinterpretq_s8_u8(vshrq_n_u8(q, 6));
+            }
+        }
+        Decoded {
+            v,
+            sc: std::array::from_fn(|k| (*b.add(k) & 15) as i32),
+            mn: Some(std::array::from_fn(|k| (*b.add(k) >> 4) as i16)),
+            d: ld_f16(b.add(80)),
+            dmin: ld_f16(b.add(82)),
+        }
+    }
+}
+
+impl BlockK for K3 {
+    const BYTES: usize = 110;
+    #[inline(always)]
+    unsafe fn decode(b: *const u8) -> Decoded {
+        let (m3, one, four) = (vdupq_n_u8(3), vdupq_n_u8(1), vdupq_n_s8(4));
+        let mut v = [vdupq_n_s8(0); 16];
+        for h in 0..2 {
+            let hm = vld1q_u8(b.add(16 * h));
+            for n in 0..2 {
+                let q = vld1q_u8(b.add(32 + 32 * n + 16 * h));
+                for j in 0..4 {
+                    let lo = vandq_u8(vshlq_u8(q, vdupq_n_s8(-2 * j as i8)), m3);
+                    let hi = vandq_u8(vshlq_u8(hm, vdupq_n_s8(-((4 * n + j) as i8))), one);
+                    v[8 * n + 2 * j + h] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo, vshlq_n_u8(hi, 2))), four);
+                }
+            }
+        }
+        let sc = crate::quant::reference::unpack_q3k_scales(std::slice::from_raw_parts(b.add(96), 12));
+        Decoded { v, sc: sc.map(i32::from), mn: None, d: ld_f16(b.add(108)), dmin: 0.0 }
+    }
+}
+
+impl BlockK for Lut4 {
+    const BYTES: usize = iq::LUT4_BYTES;
+    #[inline(always)]
+    unsafe fn decode(b: *const u8) -> Decoded {
+        let lut = vld1q_s8(iq::LUT4_VALUES[*b.add(4) as usize].as_ptr());
+        let m4 = vdupq_n_u8(15);
+        let mut v = [vdupq_n_s8(0); 16];
+        for j in 0..8 {
+            let q = vld1q_u8(b.add(24 + 16 * j));
+            let k = j / 2 * 4 + j % 2;
+            v[k] = vqtbl1q_s8(lut, vandq_u8(q, m4));
+            v[k + 2] = vqtbl1q_s8(lut, vshrq_n_u8(q, 4));
+        }
+        let sc = std::array::from_fn(|k| *(b.add(8 + k) as *const i8) as i32);
+        Decoded { v, sc, mn: None, d: f32::from_le_bytes(*(b as *const [u8; 4])), dmin: 0.0 }
+    }
+}
+
+impl BlockK for Iq4Xs {
+    const BYTES: usize = 136;
+    #[inline(always)]
+    unsafe fn decode(b: *const u8) -> Decoded {
+        let mut v = [vdupq_n_s8(0); 16];
+        for j in 0..8 {
+            (v[2 * j], v[2 * j + 1]) = generic::iq4_unpack(b.add(8 + 16 * j));
+        }
+        let sc = iq::iq4_xs_scales(std::slice::from_raw_parts(b, Self::BYTES));
+        Decoded { v, sc, mn: None, d: ld_f16(b), dmin: 0.0 }
+    }
+}
+
+impl<const ID: u32> BlockK for Iq<ID> {
+    const BYTES: usize = match ID {
+        16 => 66,
+        17 => 74,
+        18 => 98,
+        19 => 50,
+        21 => 110,
+        22 => 82,
+        29 => 56,
+        _ => panic!("not a codebook format"),
+    };
+    #[inline(always)]
+    unsafe fn decode(b: *const u8) -> Decoded {
+        let ty = const {
+            match ID {
+                16 => GgmlType::IQ2_XXS,
+                17 => GgmlType::IQ2_XS,
+                18 => GgmlType::IQ3_XXS,
+                19 => GgmlType::IQ1_S,
+                21 => GgmlType::IQ3_S,
+                22 => GgmlType::IQ2_S,
+                _ => GgmlType::IQ1_M,
+            }
+        };
+        let b = std::slice::from_raw_parts(b, Self::BYTES);
+        let r = iq::Reader::new(ty);
+        let mut v = [vdupq_n_s8(0); 16];
+        for (k, v) in v.iter_mut().enumerate() {
+            let ((m0, s0), (m1, s1)) = (r.group(b, 2 * k), r.group(b, 2 * k + 1));
+            let pair = |a: u64, b: u64| vreinterpretq_s8_u64(vcombine_u64(vcreate_u64(a), vcreate_u64(b)));
+            let s = pair(s0, s1);
+            *v = vsubq_s8(veorq_s8(pair(m0, m1), s), s);
+        }
+        let (sc, d) = r.scales(b);
+        Decoded { v, sc, mn: None, d, dmin: 0.0 }
+    }
+}
+
+/// Dot of the 16 mins with a token's 16 block sums, in 4 parts.
+#[inline(always)]
+unsafe fn mins_dot4(m: &[i16; 16], s: &[i16; 16]) -> int32x4_t {
+    let (m0, m1) = (vld1q_s16(m.as_ptr()), vld1q_s16(m.as_ptr().add(8)));
+    let (s0, s1) = (vld1q_s16(s.as_ptr()), vld1q_s16(s.as_ptr().add(8)));
+    let p = vmlal_high_s16(vmull_s16(vget_low_s16(m0), vget_low_s16(s0)), m0, s0);
+    vmlal_high_s16(vmlal_s16(p, vget_low_s16(m1), vget_low_s16(s1)), m1, s1)
+}
+
+/// One weight row × `N` tokens for any 256-value format.
+#[inline(always)]
+unsafe fn dot_k<B: BlockK, D: I8Dot, const N: usize>(w: &[u8], a: [&[BlockQ8K]; N]) -> [f32; N] {
+    debug_assert!(w.len() >= a[0].len() * B::BYTES);
+    let mut out = [0.0f32; N];
+    for i in 0..a[0].len() {
+        if N == 1 {
+            prefetch(w.as_ptr().add(i * B::BYTES), B::BYTES);
+        }
+        let r = B::decode(w.as_ptr().add(i * B::BYTES));
+        for t in 0..N {
+            let ab = a[t].get_unchecked(i);
+            let mut sum = vdupq_n_s32(0);
+            for k in 0..16 {
+                let p = D::dot(vdupq_n_s32(0), r.v[k], vld1q_s8(ab.qs.as_ptr().add(16 * k)));
+                sum = vmlaq_n_s32(sum, p, r.sc[k]);
+            }
+            let mut f = r.d * vaddvq_s32(sum) as f32;
+            if let Some(m) = &r.mn {
+                f -= r.dmin * vaddvq_s32(mins_dot4(m, &ab.bsums)) as f32;
+            }
+            out[t] += f * ab.d;
+        }
+    }
     out
+}
+
+/// Repacked low-bit weights × one token. Same integers and float order as [`dot_k`].
+#[inline(always)]
+unsafe fn dot_lut4<D: I8Dot>(w: &[u8], a: &[BlockQ8K]) -> f32 {
+    // a row has one table; the codes of Q3_K are its values + 4
+    match w.get(4) {
+        Some(4) => dot_lut4_with::<D, true>(w, a),
+        _ => dot_lut4_with::<D, false>(w, a),
+    }
+}
+
+#[inline(always)]
+unsafe fn dot_lut4_with<D: I8Dot, const DIRECT: bool>(w: &[u8], a: &[BlockQ8K]) -> f32 {
+    debug_assert!(w.len() >= a.len() * Lut4::BYTES);
+    let m4 = vdupq_n_u8(15);
+    let lut = vld1q_s8(iq::LUT4_VALUES[w.get(4).map_or(0, |&t| t as usize)].as_ptr());
+    let mut out = 0.0f32;
+    for (i, ab) in a.iter().enumerate() {
+        let b = w.as_ptr().add(i * Lut4::BYTES);
+        prefetch(b, Lut4::BYTES);
+        let y = ab.qs.as_ptr();
+        let sc = vld1q_s8(b.add(8) as *const i8);
+        let (s0, s1) = (vmovl_s8(vget_low_s8(sc)), vmovl_high_s8(sc));
+        let sc = [vmovl_s16(vget_low_s16(s0)), vmovl_high_s16(s0), vmovl_s16(vget_low_s16(s1)), vmovl_high_s16(s1)];
+        let mut sum = vdupq_n_s32(0);
+        for (h, sc) in sc.iter().enumerate() {
+            let (q0, q1) = (vld1q_u8(b.add(24 + 32 * h)), vld1q_u8(b.add(40 + 32 * h)));
+            let y = y.add(64 * h);
+            let dot = |c: uint8x16_t, y: *const i8| {
+                let v = if DIRECT { vreinterpretq_s8_u8(c) } else { vqtbl1q_s8(lut, c) };
+                D::dot(vdupq_n_s32(0), v, vld1q_s8(y))
+            };
+            let p01 = vpaddq_s32(dot(vandq_u8(q0, m4), y), dot(vandq_u8(q1, m4), y.add(16)));
+            let p23 = vpaddq_s32(dot(vshrq_n_u8(q0, 4), y.add(32)), dot(vshrq_n_u8(q1, 4), y.add(48)));
+            // the sums of 4 groups of 16 values, each with its scale
+            sum = vmlaq_s32(sum, vpaddq_s32(p01, p23), *sc);
+        }
+        if DIRECT {
+            let (b0, b1) = (vld1q_s16(ab.bsums.as_ptr()), vld1q_s16(ab.bsums.as_ptr().add(8)));
+            let c = vmlal_high_s16(vmull_s16(vget_low_s16(s0), vget_low_s16(b0)), s0, b0);
+            let c = vmlal_high_s16(vmlal_s16(c, vget_low_s16(s1), vget_low_s16(b1)), s1, b1);
+            sum = vsubq_s32(sum, vshlq_n_s32(c, 2));
+        }
+        let f = f32::from_le_bytes(*(b as *const [u8; 4])) * vaddvq_s32(sum) as f32;
+        out += f * ab.d;
+    }
+    out
+}
+
+/// Call `$go!(BlockKType)` for the types that only have the generic 256-value kernels.
+macro_rules! for_low_bit {
+    ($ty:expr, $go:ident) => {
+        match $ty {
+            GgmlType::Q2_K => $go!(K2),
+            GgmlType::Q3_K => $go!(K3),
+            GgmlType::Lut4 => $go!(Lut4),
+            GgmlType::IQ4_XS => $go!(Iq4Xs),
+            GgmlType::IQ2_XXS => $go!(Iq<16>),
+            GgmlType::IQ2_XS => $go!(Iq<17>),
+            GgmlType::IQ3_XXS => $go!(Iq<18>),
+            GgmlType::IQ1_S => $go!(Iq<19>),
+            GgmlType::IQ3_S => $go!(Iq<21>),
+            GgmlType::IQ2_S => $go!(Iq<22>),
+            GgmlType::IQ1_M => $go!(Iq<29>),
+            t => unreachable!("no low-bit kernel for {t:?}"),
+        }
+    };
+}
+
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn low_bit_dotprod<B: BlockK, const N: usize>(w: &[u8], a: [&[BlockQ8K]; N]) -> [f32; N] {
+    dot_k::<B, Sdot, N>(w, a)
+}
+#[target_feature(enable = "neon")]
+unsafe fn low_bit_neon<B: BlockK, const N: usize>(w: &[u8], a: [&[BlockQ8K]; N]) -> [f32; N] {
+    dot_k::<B, Mull, N>(w, a)
+}
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn lut4_dotprod(w: &[u8], a: &[BlockQ8K]) -> f32 {
+    dot_lut4::<Sdot>(w, a)
+}
+#[target_feature(enable = "neon")]
+unsafe fn lut4_neon(w: &[u8], a: &[BlockQ8K]) -> f32 {
+    dot_lut4::<Mull>(w, a)
+}
+#[target_feature(enable = "neon,i8mm")]
+unsafe fn low_bit_tile<B: BlockK, const P: usize>(w: [&[u8]; 2], a: [&[PairQ8K]; P]) -> [[f32; 4]; P] {
+    tile_k::<B, P>(w, a)
+}
+
+/// One row of a low-bit type (Q2_K, Q3_K, IQ*, Lut4) × `N` tokens.
+pub unsafe fn dot_low_bit<const N: usize>(f: &CpuFeatures, ty: GgmlType, w: &[u8], a: [&[BlockQ8K]; N]) -> [f32; N] {
+    macro_rules! go {
+        ($b:ty) => {
+            if f.dotprod {
+                low_bit_dotprod::<$b, N>(w, a)
+            } else {
+                low_bit_neon::<$b, N>(w, a)
+            }
+        };
+    }
+    if N == 1 && ty == GgmlType::Lut4 {
+        return [if f.dotprod { lut4_dotprod(w, a[0]) } else { lut4_neon(w, a[0]) }; N];
+    }
+    for_low_bit!(ty, go)
+}
+
+/// Two rows of a low-bit type × `P` token pairs.
+pub unsafe fn tile_low_bit<const P: usize>(ty: GgmlType, w: [&[u8]; 2], a: [&[PairQ8K]; P]) -> [[f32; 4]; P] {
+    macro_rules! go {
+        ($b:ty) => {
+            low_bit_tile::<$b, P>(w, a)
+        };
+    }
+    for_low_bit!(ty, go)
+}
+
+/// Two weight rows × `P` token pairs of k-quant blocks.
+#[inline(always)]
+unsafe fn tile_k<B: BlockK, const P: usize>(w: [&[u8]; 2], a: [&[PairQ8K]; P]) -> [[f32; 4]; P] {
+    let nb = a[0].len();
+    debug_assert!(w[0].len() >= nb * B::BYTES && w[1].len() >= nb * B::BYTES);
+    let mut acc = [vdupq_n_f32(0.0); P];
+    for i in 0..nb {
+        let r0 = B::decode(w[0].as_ptr().add(i * B::BYTES));
+        let r1 = B::decode(w[1].as_ptr().add(i * B::BYTES));
+        let mut sum = [vdupq_n_s32(0); P];
+        for k in 0..16 {
+            let lo = zip_lo(r0.v[k], r1.v[k]);
+            let hi = zip_hi(r0.v[k], r1.v[k]);
+            let sc = vcombine_s32(vdup_n_s32(r0.sc[k]), vdup_n_s32(r1.sc[k]));
+            for t in 0..P {
+                let q = a[t].get_unchecked(i).qs.as_ptr().add(32 * k);
+                let s = smmla(smmla(vdupq_n_s32(0), lo, vld1q_s8(q)), hi, vld1q_s8(q.add(16)));
+                sum[t] = vmlaq_s32(sum[t], s, sc);
+            }
+        }
+        let dw = vcombine_f32(vdup_n_f32(r0.d), vdup_n_f32(r1.d));
+        for t in 0..P {
+            let ab = a[t].get_unchecked(i);
+            let mut f = vmulq_f32(vcvtq_f32_s32(sum[t]), dw);
+            if let (Some(m0), Some(m1)) = (&r0.mn, &r1.mn) {
+                let s = vpaddq_s32(
+                    vpaddq_s32(mins_dot4(m0, &ab.sums[0]), mins_dot4(m0, &ab.sums[1])),
+                    vpaddq_s32(mins_dot4(m1, &ab.sums[0]), mins_dot4(m1, &ab.sums[1])),
+                );
+                let dm = vcombine_f32(vdup_n_f32(r0.dmin), vdup_n_f32(r1.dmin));
+                f = vfmsq_f32(f, vcvtq_f32_s32(s), dm);
+            }
+            acc[t] = vfmaq_f32(acc[t], f, vld1q_f32(ab.d.as_ptr()));
+        }
+    }
+    let mut out = [[0.0f32; 4]; P];
+    for t in 0..P {
+        vst1q_f32(out[t].as_mut_ptr(), acc[t]);
+    }
+    out
+}
+
+macro_rules! gen_tiles {
+    ($($name:ident $f:ident $b:ty, $a:ty;)*) => { $(
+        #[target_feature(enable = "neon,i8mm")]
+        pub unsafe fn $name<const P: usize>(w: [&[u8]; 2], a: [&[$a]; P]) -> [[f32; 4]; P] {
+            $f::<$b, P>(w, a)
+        }
+    )* };
+}
+gen_tiles! {
+    tile_q8_0 tile32 B8, PairQ8_0;
+    tile_q4_0 tile32 B4, PairQ8_0;
+    tile_q5_0 tile32 B5, PairQ8_0;
+    tile_iq4_nl tile32 B4Nl, PairQ8_0;
+    tile_q4_k tile_k K4, PairQ8K;
+    tile_q5_k tile_k K5, PairQ8K;
+    tile_q6_k tile_k K6, PairQ8K;
 }
 
 // ---------------------------------------------------------------------------------------

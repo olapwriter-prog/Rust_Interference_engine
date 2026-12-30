@@ -8,7 +8,7 @@
 mod jni_bridge;
 
 use rie_core::chat::{Message, Role};
-use rie_core::engine::{load_model, make_pool, Engine, EngineConfig, GenerateParams};
+use rie_core::engine::{load_model, make_pool, Engine, EngineConfig, GenerateParams, Repack};
 use rie_core::model::cpu::CpuBackend;
 use rie_core::{GenerationStats, SamplerParams, StopReason};
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -94,7 +94,7 @@ fn write_err(buf: *mut c_char, len: usize, msg: &str) {
 }
 
 pub(crate) fn load_engine(path: &str, cfg: &RieConfig) -> Result<RieEngine, String> {
-    let (model, tok) = load_model(path).map_err(|e| e.to_string())?;
+    let (mut model, tok) = load_model(path).map_err(|e| e.to_string())?;
     let ecfg = EngineConfig {
         n_threads: (cfg.n_threads > 0).then_some(cfg.n_threads as usize),
         n_ctx: if cfg.n_ctx > 0 { cfg.n_ctx as usize } else { 4096 },
@@ -107,11 +107,10 @@ pub(crate) fn load_engine(path: &str, cfg: &RieConfig) -> Result<RieEngine, Stri
             3 => rie_core::KvType::Turbo4Kv,
             _ => rie_core::KvType::Q8_0,
         },
+        repack: if cfg.use_gpu != 0 { Repack::Off } else { Repack::Auto },
         ..Default::default()
     };
-    if ecfg.mlock {
-        model.gguf.lock_in_memory();
-    }
+    ecfg.prepare_model(&mut model);
     let n_ctx = ecfg.n_ctx.min(model.cfg.ctx_train).max(16);
     #[cfg(feature = "gpu")]
     if cfg.use_gpu != 0 {
