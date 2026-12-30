@@ -24,12 +24,18 @@ fn words(path: &str) -> Vec<[u8; 4]> {
 /// Worst relative error (vs the row's largest reference logit) over all tokens, for several
 /// batch splits; also checks that the top-1 token agrees everywhere.
 fn check(name: &str, tol: f32) {
-    let path = data(name);
+    check_path(&data(name), tol);
+}
+
+fn check_path(path: &str, tol: f32) {
+    let name = path.rsplit('/').next().unwrap();
     let tokens: Vec<u32> = words(&format!("{path}.tokens")).into_iter().map(|b| i32::from_le_bytes(b) as u32).collect();
     let want: Vec<f32> = words(&format!("{path}.logits")).into_iter().map(f32::from_le_bytes).collect();
-    let model = Arc::new(Model::load(Arc::new(GgufFile::open(&path).unwrap())).unwrap());
+    let model = Arc::new(Model::load(Arc::new(GgufFile::open(path).unwrap())).unwrap());
     let (n, nv) = (tokens.len(), model.cfg.n_vocab);
-    assert_eq!(want.len(), n * nv);
+    // the embedding may have more rows than the tokenizer has tokens
+    let cols = want.len() / n;
+    assert!(cols >= nv && want.len() % n == 0);
     let pool = Arc::new(ThreadPool::new(PoolConfig { n_threads: 2, cores: vec![], spin: Duration::from_micros(20) }));
     let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
     for batch in [n, 1, 5] {
@@ -40,7 +46,7 @@ fn check(name: &str, tol: f32) {
             be.forward(&tokens[s..e], s, true, &mut got[s * nv..e * nv]).unwrap();
         }
         for t in 0..n {
-            let (g, w) = (&got[t * nv..(t + 1) * nv], &want[t * nv..(t + 1) * nv]);
+            let (g, w) = (&got[t * nv..(t + 1) * nv], &want[t * cols..t * cols + nv]);
             let scale = w.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             let err = g.iter().zip(w).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) / scale;
             assert!(err < tol, "{name} batch {batch} token {t}: rel err {err:.2e}");
@@ -237,4 +243,27 @@ fn inkling2_adapter_equals_merged_weights() {
         let d = diff(&want, &run(open(), Some(adapter.clone()), batch));
         assert!(d < 2e-3, "batch {batch}: {d}");
     }
+}
+
+/// Qwen3.5 files as llama.cpp's converter writes them: `ssm_a = -exp(A_log)`, value heads
+/// tiled over the key heads, `[qkv | z]` and `[beta | alpha]` fused.
+#[test]
+fn qwen35_matches_transformers() {
+    for f in ["qwen35_dense2.gguf", "qwen35_dense4.gguf", "qwen35_moe4.gguf"] {
+        check(f, 2e-3);
+    }
+}
+
+/// Every model in the directory `RIE_PARITY` (made by `scripts/hf_parity/all_archs.py`
+/// with llama.cpp's converter) against its transformers logits.
+#[test]
+#[ignore = "needs RIE_PARITY"]
+fn converted_models_match_transformers() {
+    let dir = std::env::var("RIE_PARITY").expect("RIE_PARITY");
+    let mut files: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path().display().to_string()).collect();
+    files.retain(|f| f.ends_with(".gguf"));
+    files.sort();
+    let bad: Vec<&String> = files.iter().filter(|f| std::panic::catch_unwind(|| check_path(f, 2e-3)).is_err()).collect();
+    println!("{} models, failing: {bad:?}", files.len());
+    assert!(!files.is_empty() && bad.is_empty());
 }

@@ -1461,7 +1461,7 @@ fn delta_forward(
 
     let qs = 1.0 / (dk as f32).sqrt();
     let ratio = nv / nk.max(1);
-    let llama_layout = dc.variant == DeltaVariant::Qwen4;
+    let qwen4 = dc.variant == DeltaVariant::Qwen4;
     let mut o_all = vec![0.0f32; n * vd];
     let mut u = vec![0.0f32; dv];
     for t in 0..n {
@@ -1472,7 +1472,7 @@ fn delta_forward(
         for kh in 0..nk {
             let qsrc = &row[kh * dk..(kh + 1) * dk];
             let ksrc = &row[kd + kh * dk..kd + (kh + 1) * dk];
-            let l2_eps = if llama_layout { eps } else { 1e-6 };
+            let l2_eps = if qwen4 { eps } else { 1e-6 };
             let qinv = 1.0 / (dot_f32(qsrc, qsrc) + l2_eps).sqrt();
             let kinv = 1.0 / (dot_f32(ksrc, ksrc) + l2_eps).sqrt();
             for j in 0..dk {
@@ -1483,15 +1483,15 @@ fn delta_forward(
         let vt_all = &row[2 * kd..];
         for h in 0..nv {
             // llama.cpp GGUFs tile the value heads over the key heads
-            let kh = if llama_layout { h % nk } else { h / ratio };
+            let kh = if dc.tiled { h % nk } else { h / ratio };
             let qt = &qn[kh * dk..(kh + 1) * dk];
             let kt = &kn[kh * dk..(kh + 1) * dk];
             let vt = &vt_all[h * dv..(h + 1) * dv];
             let be = 1.0 / (1.0 + (-b_raw[t * nv + h]).exp());
             let ax = a_raw[t * nv + h] + dl.dt_bias[h];
             let sp = if ax > 20.0 { ax } else { ax.exp().ln_1p() };
-            // the qwen4exp converter stores ssm_a = -exp(A_log)
-            let al = if llama_layout { (dl.a_log[h] * sp).exp() } else { (-dl.a_log[h].exp() * sp).exp() };
+            // llama.cpp's converter stores ssm_a = -exp(A_log)
+            let al = if dc.tiled { (dl.a_log[h] * sp).exp() } else { (-dl.a_log[h].exp() * sp).exp() };
             let s = &mut ds.ssm_state[h * dv * dk..(h + 1) * dv * dk];
             for i in 0..dv {
                 let srow = &mut s[i * dk..(i + 1) * dk];
@@ -1520,7 +1520,7 @@ fn delta_forward(
             rmsnorm_inplace(&mut o_all[off..off + dv], &dl.norm_w, eps);
             for i in 0..dv {
                 let zv = z[t * vd + h * dv + i];
-                o_all[off + i] *= if llama_layout { 1.0 / (1.0 + (-zv).exp()) } else { silu(zv) };
+                o_all[off + i] *= if qwen4 { 1.0 / (1.0 + (-zv).exp()) } else { silu(zv) };
             }
         }
     }

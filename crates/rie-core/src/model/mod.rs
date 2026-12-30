@@ -566,7 +566,9 @@ impl Model {
                 q_norm: opt_vec(&p("attn_q_norm.weight"))?,
                 k_norm: opt_vec(&p("attn_k_norm.weight"))?,
                 // gpt-oss names its pre-FFN norm `post_attention_norm`
-                post_attn_norm: if cfg.arch == Arch::GptOss { None } else { opt_vec(&p("post_attention_norm.weight"))? },
+                // without an `ffn_norm`, llama.cpp's `post_attention_norm` is the norm before the
+                // feed-forward (gpt-oss, Qwen3.5), not one after the attention (Gemma, Muse)
+                post_attn_norm: if g.tensor(&p("ffn_norm.weight")).is_none() { None } else { opt_vec(&p("post_attention_norm.weight"))? },
                 delta,
                 ffn_norm: match opt_vec(&p("ffn_norm.weight"))? {
                     Some(v) => v,

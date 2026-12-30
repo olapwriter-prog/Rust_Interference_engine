@@ -56,7 +56,7 @@ impl Arch {
             "gemma" => Arch::Gemma,
             "gemma2" => Arch::Gemma2,
             "gemma3" => Arch::Gemma3,
-            "granite" => Arch::Granite,
+            "granite" | "granitemoe" => Arch::Granite,
             "qwen3moe" => Arch::Qwen3Moe,
             "qwen2moe" => Arch::Qwen2Moe,
             "qwen35" => Arch::Qwen35,
@@ -80,6 +80,7 @@ impl Arch {
             "gemma2",
             "gemma3",
             "granite",
+            "granitemoe",
             "qwen3moe",
             "qwen2moe",
             "qwen35",
@@ -96,12 +97,10 @@ impl Arch {
 /// Tensor conventions of a Gated DeltaNet GGUF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaVariant {
-    /// RIE's original Qwen3.5 path: value head `h` reads key head `h / (n_v / n_k)`,
-    /// `ssm_a` holds `A_log`, the output gate is `silu(z)`.
+    /// Qwen3.5: the output gate is `silu(z)`.
     Qwen35,
-    /// llama.cpp's `qwen4exp` layout: value heads are tiled over the key heads (head `h`
-    /// reads key head `h % n_k`), `ssm_a` holds `-exp(A_log)`, the output gate is
-    /// `sigmoid(z)`, and q/k are L2-normalized with the model's RMS epsilon.
+    /// Qwen4: the output gate is `sigmoid(z)`, and q/k are L2-normalized with the model's
+    /// RMS epsilon.
     Qwen4,
 }
 
@@ -114,6 +113,10 @@ pub struct DeltaConfig {
     pub k_head_dim: usize,
     pub v_head_dim: usize,
     pub variant: DeltaVariant,
+    /// llama.cpp's file layout: value heads are tiled over the key heads (head `h` reads key
+    /// head `h % n_k`) and `ssm_a` holds `-exp(A_log)`. Otherwise (files made by older RIE
+    /// tools) value head `h` reads key head `h / (n_v / n_k)` and `ssm_a` holds `A_log`.
+    pub tiled: bool,
 }
 
 impl DeltaConfig {
@@ -452,7 +455,8 @@ impl ModelConfig {
                 bail!(Format, "{n_v_heads} value heads not divisible by {n_k_heads} key heads");
             }
             let variant = if qwen4 { DeltaVariant::Qwen4 } else { DeltaVariant::Qwen35 };
-            (Some(DeltaConfig { conv_kernel, n_k_heads, n_v_heads, k_head_dim, v_head_dim, variant }), lin, true)
+            let tiled = qwen4 || delta_is_tiled(g);
+            (Some(DeltaConfig { conv_kernel, n_k_heads, n_v_heads, k_head_dim, v_head_dim, variant, tiled }), lin, true)
         } else {
             (None, vec![false; n_layer], false)
         };
@@ -605,6 +609,24 @@ impl ModelConfig {
             ple,
         })
     }
+}
+
+/// Was this Qwen3.5 file written by llama.cpp's converter? It stores `ssm_a = -exp(A_log)`,
+/// which is negative everywhere; `A_log` itself starts out as `ln(1..16)`.
+fn delta_is_tiled(g: &GgufFile) -> bool {
+    let mut any = false;
+    for t in g.tensors.iter().filter(|t| t.name.ends_with(".ssm_a")) {
+        let mut v = vec![0.0f32; t.n_elements() as usize];
+        if t.ty.block_size() != 1 {
+            return false;
+        }
+        crate::quant::dequantize_row(t.ty, g.tensor_data(t), &mut v);
+        if v.iter().any(|&x| x >= 0.0) {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 type Qwen4Parts = (Option<HcConfig>, Option<QsaConfig>, Option<PleConfig>);
