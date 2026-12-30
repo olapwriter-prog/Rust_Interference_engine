@@ -84,6 +84,18 @@ pub fn random_weight(rng: &mut Rng, ty: GgmlType, rows: usize, cols: usize, gain
                     data[b * bb + off] = bits[0];
                     data[b * bb + off + 1] = bits[1];
                 }
+                // FP4 formats: byte scales, kept in a range of magnitudes like the others
+                let g = (gain.max(1e-6).log2().round() as i32).clamp(-20, 20);
+                match ty {
+                    GgmlType::MXFP4 => data[b * bb] = (120 + g + (rng.next_u64() % 3) as i32) as u8,
+                    GgmlType::NVFP4 => {
+                        for s in 0..4 {
+                            // UE4M3 with exponent 1..4: about 2^-6..2^-3, never NaN
+                            data[b * bb + s] = (((1 + rng.next_u64() % 4) << 3) | (rng.next_u64() & 7)) as u8;
+                        }
+                    }
+                    _ => {}
+                }
             }
             data
         }

@@ -39,6 +39,11 @@ pub enum Arch {
     /// the attention, a weightless norm on the embeddings, tight post-norms, and a logit
     /// multiplier before the final softcap.
     MuseGlimmer,
+    /// Thinking Machines Inkling 2 (llama.cpp `inkling2`): relative-position bias instead of
+    /// RoPE, short convolutions, attention over depth, sigmoid MoE (see `model::inkling`).
+    Inkling2,
+    /// Inkling 2 Loop (`inkling2_loop`): Inkling 2 whose core layers run several passes.
+    Inkling2Loop,
 }
 
 impl Arch {
@@ -59,6 +64,8 @@ impl Arch {
             "qwen4exp" => Arch::Qwen4Exp,
             "gpt-oss" => Arch::GptOss,
             "muse-glimmer" => Arch::MuseGlimmer,
+            "inkling2" => Arch::Inkling2,
+            "inkling2_loop" => Arch::Inkling2Loop,
             _ => return None,
         })
     }
@@ -80,6 +87,8 @@ impl Arch {
             "qwen4exp",
             "gpt-oss",
             "muse-glimmer",
+            "inkling2",
+            "inkling2_loop",
         ]
     }
 }
@@ -339,8 +348,12 @@ impl ModelConfig {
             bail!(Format, "nextn_predict_layers {n_layer_nextn} >= block_count {n_layer_all}");
         }
         let n_layer = n_layer_all - n_layer_nextn;
-        let n_head = req("attention.head_count")?;
-        let n_head_kv = g.get_u64(&key("attention.head_count_kv")).map(|v| v as usize).unwrap_or(n_head);
+        // per-layer head counts (Inkling 2) are summarized by their largest value here
+        let max_arr = |k: &str| -> Option<usize> {
+            g.get_u64(&key(k)).or_else(|| g.get_arr(&key(k)).and_then(|a| a.iter().filter_map(|v| v.as_u64()).max())).map(|v| v as usize)
+        };
+        let n_head = max_arr("attention.head_count").ok_or_else(|| Error::Missing(format!("metadata {}", key("attention.head_count"))))?;
+        let n_head_kv = max_arr("attention.head_count_kv").unwrap_or(n_head);
         let head_dim = g.get_u64(&key("attention.key_length")).map(|v| v as usize).unwrap_or(n_embd / n_head);
         if let Some(vl) = g.get_u64(&key("attention.value_length")) {
             if vl as usize != head_dim {

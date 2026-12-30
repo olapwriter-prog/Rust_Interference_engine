@@ -139,6 +139,8 @@ pub struct CpuBackend {
     /// Qwen4: QSA indexer caches, per layer
     qsa_cache: Vec<Option<QsaCache>>,
     hc: HcScratch,
+    /// Inkling 2: its own caches (see `model::inkling`)
+    ink: Option<super::inkling::InkState>,
 }
 
 /// Scratch buffers for mixture-of-experts layers.
@@ -166,7 +168,10 @@ impl CpuBackend {
             KvType::Turbo4 | KvType::Turbo4Kv if c.head_dim % QK != 0 || c.head_dim > 512 => KvType::F16,
             k => k,
         };
-        let cache = (0..c.n_layer)
+        // Inkling 2 keeps its own caches
+        let n_cache_layers = if model.inkling.is_some() { 0 } else { c.n_layer };
+        let ink = model.inkling.as_ref().map(|m| super::inkling::InkState::new(m, n_ctx, max_batch));
+        let cache = (0..n_cache_layers)
             .map(|il| {
                 let linear = c.layer_is_linear.get(il).copied().unwrap_or(false);
                 let slots = if linear {
@@ -216,7 +221,7 @@ impl CpuBackend {
                 }
             })
             .collect();
-        let delta_cache = (0..c.n_layer)
+        let delta_cache = (0..n_cache_layers)
             .map(|il| {
                 if c.layer_is_linear.get(il).copied().unwrap_or(false) {
                     c.delta.as_ref().map(|dc| DeltaState {
@@ -240,7 +245,7 @@ impl CpuBackend {
             },
             None => HcScratch::default(),
         };
-        let qsa_cache = (0..c.n_layer)
+        let qsa_cache = (0..n_cache_layers)
             .map(|il| match &c.qsa {
                 Some(q) if q.layers[il] => {
                     Some(QsaCache { k_raw: vec![0.0; n_ctx * q.head_dim], pooled: vec![0.0; (n_ctx / q.kpool + 1) * q.head_dim] })
@@ -311,6 +316,7 @@ impl CpuBackend {
             ple_conv,
             qsa_cache,
             hc,
+            ink,
             model,
             pool,
             n_ctx,
@@ -1149,9 +1155,21 @@ impl Backend for CpuBackend {
     }
     fn forward(&mut self, tokens: &[u32], pos: usize, all_logits: bool, logits: &mut [f32]) -> Result<()> {
         self.hidden_rows = 0;
+        if let (Some(m), Some(st)) = (self.model.inkling.as_ref(), self.ink.as_mut()) {
+            if tokens.is_empty() || tokens.len() > self.max_batch || pos + tokens.len() > self.n_ctx {
+                bail!(Runtime, "batch of {} at {pos} exceeds the batch size {} or context {}", tokens.len(), self.max_batch, self.n_ctx);
+            }
+            if self.lora.is_some() {
+                bail!(Unsupported, "LoRA adapters on Inkling 2 models");
+            }
+            return m.forward(&self.model, &self.pool, st, tokens, pos, all_logits, logits);
+        }
         self.forward_impl(tokens, pos, all_logits, logits)
     }
     fn hidden(&self) -> Option<&[f32]> {
+        if let Some(st) = &self.ink {
+            return (!st.hidden.is_empty()).then_some(&st.hidden[..]);
+        }
         (self.hidden_rows > 0).then(|| &self.xn[..self.hidden_rows * self.model.cfg.n_embd])
     }
     fn set_lora(&mut self, lora: Option<Arc<LoraAdapter>>) -> Result<()> {

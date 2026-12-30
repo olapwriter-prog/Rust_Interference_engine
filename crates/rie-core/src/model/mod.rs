@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod cpu;
+pub mod inkling;
 
 pub use config::{Activation, Arch, DeltaVariant, HcConfig, ModelConfig, MoeGating, PleConfig, QsaConfig, YarnConfig};
 
@@ -242,6 +243,8 @@ pub struct Model {
     pub output: Weight,
     pub rope_factors: Option<Vec<f32>>,
     pub layers: Vec<LayerWeights>,
+    /// Inkling 2 / Inkling 2 Loop, which run their own forward pass (`layers` is empty).
+    pub inkling: Option<Box<inkling::InklingModel>>,
     pub gguf: Arc<GgufFile>,
 }
 
@@ -257,6 +260,12 @@ fn weight(g: &GgufFile, t: &TensorInfo) -> Result<Weight> {
 }
 
 impl Model {
+    /// True if the model keeps recurrent state that cannot roll back to an earlier position
+    /// (Gated DeltaNet layers, Inkling 2's convolutions): a changed prefix is evaluated again.
+    pub fn is_recurrent(&self) -> bool {
+        self.cfg.delta.is_some() || self.inkling.is_some()
+    }
+
     pub fn load(gguf: Arc<GgufFile>) -> Result<Self> {
         let cfg = ModelConfig::from_gguf(&gguf)?;
         let g = &*gguf;
@@ -323,6 +332,26 @@ impl Model {
         let token_embd = get("token_embd.weight")?;
         if token_embd.cols != cfg.n_embd {
             bail!(Format, "token_embd has {} columns, expected {}", token_embd.cols, cfg.n_embd);
+        }
+        if matches!(cfg.arch, Arch::Inkling2 | Arch::Inkling2Loop) {
+            let ink = inkling::InklingModel::load(g, &cfg.arch_name, cfg.n_embd, cfg.n_layer, cfg.rms_eps)?;
+            let output = get("output.weight")?;
+            if output.cols != cfg.n_embd || output.rows < cfg.n_vocab || token_embd.rows < cfg.n_vocab {
+                bail!(Format, "inkling2: output or embedding tables smaller than the vocabulary");
+            }
+            return Ok(Model {
+                output_norm: vec("output_norm.weight")?,
+                cfg,
+                token_embd,
+                hc_head: None,
+                ple_table: None,
+                ple_scale: 1.0,
+                output,
+                rope_factors: None,
+                layers: Vec::new(),
+                inkling: Some(Box::new(ink)),
+                gguf: gguf.clone(),
+            });
         }
         let output = opt("output.weight")?.unwrap_or_else(|| token_embd.clone());
         let (output_norm, hc_head) =
@@ -573,7 +602,7 @@ impl Model {
         if output.cols != cfg.n_embd || output.rows < cfg.n_vocab {
             bail!(Format, "output matrix {}x{} does not cover vocabulary {} x {}", output.rows, output.cols, cfg.n_vocab, cfg.n_embd);
         }
-        Ok(Model { cfg, token_embd, output_norm, hc_head, ple_table, ple_scale, output, rope_factors, layers, gguf })
+        Ok(Model { cfg, token_embd, output_norm, hc_head, ple_table, ple_scale, output, rope_factors, layers, inkling: None, gguf })
     }
 
     /// Layer streaming: ask the OS to start reading layer `il` from storage

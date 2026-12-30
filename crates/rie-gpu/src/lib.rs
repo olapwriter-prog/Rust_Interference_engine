@@ -238,7 +238,7 @@ impl GpuBackend {
         {
             use rie_core::model::Arch;
             let c = &model.cfg;
-            if matches!(c.arch, Arch::GptOss | Arch::MuseGlimmer) || c.yarn.is_some() {
+            if matches!(c.arch, Arch::GptOss | Arch::MuseGlimmer | Arch::Inkling2 | Arch::Inkling2Loop) || c.yarn.is_some() {
                 return Err(Error::Unsupported(format!("{} models run on the CPU backend only", c.arch_name)));
             }
         }

@@ -85,7 +85,17 @@ pub fn quantize_model(src: &GgufFile, target: GgmlType) -> Result<Vec<u8>> {
     w.kv("general.file_type", Value::U32(file_type(target)));
     let tied = src.tensor("output.weight").is_none();
     for t in &src.tensors {
-        let matrix = t.dims.len() >= 2 && t.name.ends_with(".weight") && !t.name.contains("norm") && !t.name.contains("ffn_gate_inp");
+        // Inkling 2 keeps its small tables in F32 (as its converter does); FP4 stays as it is
+        let f32_table = ["_conv.weight", "_clip.weight", "_res_query.weight", "attn_rel_bias.weight", "loop_msg_query.weight"]
+            .iter()
+            .any(|s| t.name.ends_with(s))
+            || t.name.contains("_ctrl_");
+        let matrix = t.dims.len() >= 2
+            && t.name.ends_with(".weight")
+            && !t.name.contains("norm")
+            && !t.name.contains("ffn_gate_inp")
+            && !f32_table
+            && !matches!(t.ty, GgmlType::MXFP4 | GgmlType::NVFP4);
         let mut ty = target;
         if target == GgmlType::Q4_0 && (t.name == "output.weight" || (tied && t.name == "token_embd.weight")) {
             ty = GgmlType::Q8_0;
@@ -234,6 +244,9 @@ fn solve_spd(mut kmat: Vec<f64>, n: usize, s: &[f64], m: usize) -> Vec<f64> {
 /// per-layer report.
 pub fn moefy(gguf: Arc<GgufFile>, opts: &MoefyOptions) -> Result<(Vec<u8>, Vec<LayerReport>)> {
     let (model, _) = load_model_from(gguf.clone())?;
+    if model.inkling.is_some() {
+        bail!(Unsupported, "Inkling 2 models already use mixture-of-experts layers");
+    }
     let c = &model.cfg;
     let (ne, k) = (opts.n_expert, opts.n_used);
     if ne < 2 || k == 0 || k > ne {
@@ -644,6 +657,9 @@ pub fn moefy_lora(gguf: Arc<GgufFile>, opts: &MoefyLoraOptions) -> Result<(Vec<u
         );
     }
     let (model, _) = load_model_from(gguf.clone())?;
+    if model.inkling.is_some() {
+        bail!(Unsupported, "moefy-lora on Inkling 2 models");
+    }
     let c = &model.cfg;
     let is_dense = model.layers.iter().all(|l| matches!(l.ffn, Ffn::Dense(_)));
 

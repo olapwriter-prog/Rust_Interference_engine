@@ -56,6 +56,7 @@ CPUs (e.g. Core i5-1345U: 2 P + 8 E) and counts one thread per physical core; `-
 | `qwen4exp` | **Qwen4-35B-A3B** text, Qwen3.8-Flash-Next (CPU backend; see below) |
 | `gpt-oss` | **gpt-oss-20b** (MXFP4 experts, attention sinks, YaRN, CPU backend) |
 | `muse-glimmer` | **Muse Glimmer 1.5** text (3:1 sliding RoPE / global NoPE layers, gated attention, CPU backend) |
+| `inkling2`, `inkling2_loop` | **Inkling 2 Mini** / Small text and the Loop variants (NVFP4 experts, CPU backend; see below) |
 
 **Qwen4** (`qwen4exp`, as llama.cpp writes it) runs its full text model: Gated DeltaNet layers
 with llama.cpp's tiled value heads, gated attention with **QSA sparse attention** (each query
@@ -74,6 +75,14 @@ against an independent implementation of llama.cpp's `qwen4exp` graph.
 GGUF with llama.cpp's conversion rules, and `tests/hf_parity.rs` compares every token's logits
 (`cargo run --release -p rie-core --example logits_check -- FILE.gguf` checks any such file).
 gpt-oss uses the Harmony chat format (answers go to the `final` channel).
+
+**Inkling 2** runs its own forward pass (`model/inkling.rs`): a hidden-state conditioned
+relative-position bias with per-query sinks in place of RoPE, clipped Q/K, log-scaled
+positions on the full-attention layers, static and input-dependent short convolutions,
+attention over depth across blocks of layers, and a sigmoid-routed MoE with a softcapped
+SwiGLU. The Loop variant runs its core layers several times, mixing gated messages from the
+previous pass into each layer's inputs. Its KV cache is f32, and its convolution state, like
+DeltaNet's, means a changed prompt prefix is evaluated again from the start.
 
 **Quantizations:** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K
 (so Q4_K_M, Q5_K_M, Q6_K and Q8_0 files all work), plus F8_E4M3 tables, MXFP4 and NVFP4 (generic path). Fast int8 SIMD paths exist for Q4_0, Q4_1,

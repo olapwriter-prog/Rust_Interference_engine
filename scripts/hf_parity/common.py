@@ -24,7 +24,7 @@ def writer(path, arch, n_vocab):
     w = gguf.GGUFWriter(path, arch)
     w.add_tokenizer_model("gpt2")
     w.add_token_list([f"t{i}" for i in range(n_vocab)])
-    w.add_token_merges([])
+    w.add_token_merges(["t 0"])
     return w
 
 def t(x):

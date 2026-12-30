@@ -435,8 +435,8 @@ impl Engine {
                 }
             }
         }
-        // Recurrent DeltaNet state cannot roll back: on any prefix mismatch start over.
-        let recurrent = self.model.cfg.delta.is_some();
+        // Recurrent state (DeltaNet, Inkling 2 convolutions) cannot roll back: on any prefix mismatch start over.
+        let recurrent = self.model.is_recurrent();
         if recurrent && common < self.cached.len() {
             common = 0;
         }
@@ -562,7 +562,7 @@ impl Engine {
         // Positions after `keep` change, so their K/V (with RoPE baked in) must be recomputed;
         // the shared prefix up to `keep` is reused. A recurrent state has seen the discarded
         // tokens, so there eval_tokens finds the mismatch and starts over.
-        if self.model.cfg.delta.is_none() {
+        if !self.model.is_recurrent() {
             self.cached.truncate(keep);
         }
         self.eval_tokens(&toks)?;

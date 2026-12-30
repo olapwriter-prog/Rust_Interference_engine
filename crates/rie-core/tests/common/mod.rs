@@ -20,6 +20,8 @@ pub const ALL_TYPES: &[GgmlType] = &[
     GgmlType::Q4_K,
     GgmlType::Q5_K,
     GgmlType::Q6_K,
+    GgmlType::MXFP4,
+    GgmlType::NVFP4,
 ];
 
 pub fn assert_close(a: &[f32], b: &[f32], rtol: f32, what: &str) {

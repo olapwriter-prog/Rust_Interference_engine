@@ -1,10 +1,11 @@
 //! Forward pass against Hugging Face `transformers` on tiny random models.
 //!
 //! `tests/data/*.gguf` and their `.tokens` / `.logits` were written by
-//! `scripts/hf_parity/{gpt_oss,muse}.py`: a small random model built with the official
+//! `scripts/hf_parity/{gpt_oss,muse,inkling}.py`: a small random model built with the official
 //! modeling code, its logits for 24 tokens, and the same weights under llama.cpp's tensor
 //! names and conversion rules. The engine's f16 KV cache and int8 activations (for the
-//! MXFP4 experts) leave a small error; a wrong formula shows up orders of magnitude above it.
+//! FP4 experts) leave a small error; a wrong formula shows up orders of magnitude above it.
+//! Inkling 2 keeps an f32 cache, so its F32 file matches to float rounding.
 
 use rie_core::gguf::GgufFile;
 use rie_core::model::{cpu::CpuBackend, Backend, Model};
@@ -60,4 +61,46 @@ fn gpt_oss_matches_transformers() {
 #[test]
 fn muse_glimmer_matches_transformers() {
     check("muse.gguf", 1.5e-2);
+}
+
+/// Inkling 2 Loop (F32): relative-position bias, sinks, Q/K clips, log-scaled positions,
+/// static and dynamic short convolutions, attention over depth across blocks of 2 layers,
+/// sigmoid MoE with a selection bias, and 3 passes over a 4-layer core with gated messages.
+#[test]
+fn inkling2_loop_matches_transformers() {
+    check("inkloop.gguf", 2e-4);
+}
+
+/// Inkling 2 with NVFP4 experts and per-expert output scales (`*.scale`).
+#[test]
+fn inkling2_nvfp4_matches_transformers() {
+    check("ink_nv.gguf", 8e-2);
+}
+
+/// The engine re-evaluates a recurrent model from the start when the prompt changes, so
+/// a reused, then edited, conversation gives the logits of a fresh evaluation.
+#[test]
+fn inkling2_engine_restarts_on_a_changed_prefix() {
+    use rie_core::engine::{load_model_from, Engine};
+    let (model, tok) = load_model_from(Arc::new(GgufFile::open(data("inkloop.gguf")).unwrap())).unwrap();
+    let pool = Arc::new(ThreadPool::new(PoolConfig { n_threads: 2, cores: vec![], spin: Duration::from_micros(20) }));
+    let mk = || Engine::with_backend(model.clone(), tok.clone(), Box::new(CpuBackend::new(model.clone(), pool.clone(), 64, 4)));
+    let a: Vec<u32> = (0..12).map(|i| (i * 7 + 3) % 96).collect();
+    let mut b = a.clone();
+    b[6] = 50;
+    b.push(9);
+    let mut reused = mk();
+    reused.eval_tokens(&a).unwrap();
+    reused.eval_tokens(&b).unwrap();
+    let mut fresh = mk();
+    fresh.eval_tokens(&b).unwrap();
+    assert_eq!(reused.logits(), fresh.logits());
+    // a pure extension continues the recurrent state
+    let mut c = b.clone();
+    c.extend([1, 2, 3]);
+    reused.eval_tokens(&c).unwrap();
+    let mut fresh = mk();
+    fresh.eval_tokens(&c).unwrap();
+    let err = reused.logits().iter().zip(fresh.logits()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+    assert!(err < 1e-4, "{err}");
 }
