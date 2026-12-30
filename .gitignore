@@ -7,3 +7,4 @@
 /bindings/android/.gradle
 /bindings/ios/build
 colab_report.json
+__pycache__/
